@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""mpq_tile_gen.py — Generate a TileLang-accelerated inference module from a MiCoModel.
+
+Usage:
+    python MiCoTile/examples/mpq_tile_gen.py lenet_mnist \\
+        --weight-q 8 --act-q 8 --benchmark
+
+The script:
+1. Loads the model and applies the quantization scheme.
+2. Generates a ``MiCoTileModule`` via ``MiCoTileGen``.
+3. Optionally checks correctness against PyTorch native inference.
+4. Optionally benchmarks the TileLang module.
+"""
+
+import argparse
+import sys
+import time
+
+import torch
+
+# Make sure the parent repo is on PYTHONPATH
+sys.path.insert(0, ".")
+
+from MiCoTile import MiCoTileGen
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Generate TileLang inference module for a MiCoModel",
+    )
+    parser.add_argument(
+        "model", type=str,
+        help="Model name registered in models/model_zoo.py",
+    )
+    parser.add_argument(
+        "--weight-q", type=int, default=8,
+        help="Weight bitwidth (default: 8)",
+    )
+    parser.add_argument(
+        "--act-q", type=int, default=8,
+        help="Activation bitwidth (default: 8)",
+    )
+    parser.add_argument(
+        "--ckpt", type=str, default=None,
+        help="Path to checkpoint (default: auto-load from output/ckpt/).",
+    )
+    parser.add_argument(
+        "--benchmark", action="store_true",
+        help="Run benchmark after generation.",
+    )
+    parser.add_argument(
+        "--check", action="store_true",
+        help="Check correctness vs PyTorch native.",
+    )
+    parser.add_argument(
+        "--device", type=str, default="cuda",
+        help="Device to run on (default: cuda).",
+    )
+    args = parser.parse_args(argv)
+
+    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+
+    # ------------------------------------------------------------------
+    # 1. Load model & dataloaders
+    # ------------------------------------------------------------------
+    from models.model_zoo import from_zoo
+
+    model, train_loader, test_loader = from_zoo(args.model)
+    model.to(device)
+
+    # Optionally load a checkpoint
+    if args.ckpt:
+        ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt, strict=False)
+        print(f"Loaded checkpoint from {args.ckpt}")
+    else:
+        # Try default checkpoint location
+        import os
+        default_ckpt = f"output/ckpt/{args.model}.pth"
+        if os.path.exists(default_ckpt):
+            ckpt = torch.load(default_ckpt, map_location=device, weights_only=False)
+            model.load_state_dict(ckpt, strict=False)
+            print(f"Loaded default checkpoint: {default_ckpt}")
+
+    model.eval()
+
+    # ------------------------------------------------------------------
+    # 2. Apply quantization scheme
+    # ------------------------------------------------------------------
+    n_layers = model.n_layers
+    qscheme = [[args.weight_q] * n_layers, [args.act_q] * n_layers]
+    model.set_qscheme(qscheme)
+    print(f"Applied qscheme: w={args.weight_q}b, a={args.act_q}b ({n_layers} layers)")
+
+    # Get a sample input
+    example_input = next(iter(test_loader))[0].to(device)
+    print(f"Example input shape: {example_input.shape}")
+
+    # ------------------------------------------------------------------
+    # 3. Generate TileLang module
+    # ------------------------------------------------------------------
+    print("Generating TileLang module...")
+    t0 = time.perf_counter()
+    gen = MiCoTileGen()
+    tile_module = gen.generate(model)
+    tile_module.to(device)
+    gen_time = time.perf_counter() - t0
+    print(f"Generated in {gen_time:.2f}s")
+
+    # ------------------------------------------------------------------
+    # 4. Correctness check
+    # ------------------------------------------------------------------
+    if args.check:
+        print("Running correctness check...")
+        with torch.no_grad():
+            # Use the original model (already has qscheme set) as reference
+            ref_out = model(example_input)
+            tile_out = tile_module(example_input)
+
+        if isinstance(ref_out, tuple):
+            ref_out = ref_out[0]
+        if isinstance(tile_out, tuple):
+            tile_out = tile_out[0]
+
+        max_diff = (ref_out - tile_out).abs().max().item()
+        mean_diff = (ref_out - tile_out).abs().mean().item()
+        print(f"  Max difference: {max_diff:.6f}")
+        print(f"  Mean difference: {mean_diff:.6f}")
+
+        try:
+            torch.testing.assert_close(tile_out, ref_out, rtol=0.5, atol=0.5)
+            print("  ✓ Correctness check PASSED")
+        except AssertionError as e:
+            print(f"  ✗ Correctness check FAILED: {e}")
+
+    # ------------------------------------------------------------------
+    # 5. Benchmark
+    # ------------------------------------------------------------------
+    if args.benchmark:
+        print("Benchmarking...")
+
+        # Warmup + TileLang benchmark
+        stats = tile_module.benchmark(example_input, warmup=50, rep=200)
+        print(f"  TileLang: {stats['latency_ms']:.3f} ms ± {stats['std_ms']:.3f}")
+
+        # PyTorch native benchmark
+        model.to(device)
+        for _ in range(50):
+            _ = model(example_input)
+
+        if device.type == "cuda":
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            torch_times = []
+            for _ in range(200):
+                start.record()
+                _ = model(example_input)
+                end.record()
+                torch.cuda.synchronize()
+                torch_times.append(start.elapsed_time(end))
+            torch_ms = float(torch.tensor(torch_times).mean())
+        else:
+            t0 = time.perf_counter()
+            for _ in range(200):
+                _ = model(example_input)
+            torch_ms = (time.perf_counter() - t0) / 200 * 1000
+
+        print(f"  PyTorch:  {torch_ms:.3f} ms")
+        speedup = torch_ms / stats["latency_ms"]
+        print(f"  Speedup:  {speedup:.2f}x")
+
+        # Per-layer breakdown
+        print("\nPer-layer latency (top-10 by latency):")
+        layer_stats = tile_module.benchmark_layers(example_input, warmup=25, rep=100)
+        for entry in layer_stats[:10]:
+            print(f"  {entry['name']:40s} {entry['type']:25s} {entry['latency_ms']:.4f} ms")
+
+
+if __name__ == "__main__":
+    main()

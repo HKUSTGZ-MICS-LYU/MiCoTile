@@ -1,0 +1,206 @@
+"""MiCoTileModule — a TileLang-accelerated inference module.
+
+Wraps a MiCoModel whose ``BitLinear`` / ``BitConv2d`` layers have been
+replaced with TileLang kernel wrappers. Provides ``forward()``, a
+CUDA-event-based ``benchmark()``, and standard ``nn.Module`` APIs.
+"""
+
+import time
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+
+class MiCoTileModule(nn.Module):
+    """A model with quantized linear/conv layers accelerated by TileLang.
+
+    Created by ``MiCoTileGen.generate(model)``. Call ``.forward(x)`` to run
+    inference; call ``.benchmark(x, warmup=50, rep=200)`` to measure latency.
+
+    Args:
+        model: The patched model (BitLinear/BitConv2d replaced with wrappers).
+    """
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self._model = model
+
+    # ------------------------------------------------------------------
+    # Forward
+    # ------------------------------------------------------------------
+
+    def forward(self, x: torch.Tensor) -> Any:
+        """Run the model forward pass.
+
+        Args:
+            x: Input tensor (batch on device).
+
+        Returns:
+            Model output.
+        """
+        return self._model(x)
+
+    # ------------------------------------------------------------------
+    # Benchmark
+    # ------------------------------------------------------------------
+
+    @torch.no_grad()
+    def benchmark(
+        self,
+        x: torch.Tensor,
+        warmup: int = 50,
+        rep: int = 200,
+    ) -> dict:
+        """Profile the end-to-end forward pass.
+
+        Uses CUDA events for GPU-side timing. Falls back to ``time.time()``
+        on CPU.
+
+        Args:
+            x: Example input tensor.
+            warmup: Number of warmup iterations.
+            rep: Number of measurement iterations.
+
+        Returns:
+            Dict with ``"latency_ms"`` (mean), ``"std_ms"``, ``"min_ms"``,
+            ``"max_ms"``.
+        """
+        self.eval()
+        device = x.device
+
+        # Warmup
+        for _ in range(warmup):
+            self._model(x)
+
+        if device.type == "cuda":
+            return self._benchmark_cuda(x, rep)
+        else:
+            return self._benchmark_cpu(x, rep)
+
+    def _benchmark_cuda(self, x: torch.Tensor, rep: int) -> dict:
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        timings: list[float] = []
+
+        for _ in range(rep):
+            start.record()
+            _ = self._model(x)
+            end.record()
+            torch.cuda.synchronize()
+            timings.append(start.elapsed_time(end))
+
+        return _summarize_timings(timings)
+
+    def _benchmark_cpu(self, x: torch.Tensor, rep: int) -> dict:
+        timings: list[float] = []
+        for _ in range(rep):
+            t0 = time.perf_counter()
+            _ = self._model(x)
+            timings.append((time.perf_counter() - t0) * 1000.0)
+        return _summarize_timings(timings)
+
+    # ------------------------------------------------------------------
+    # Per-layer benchmark (identify bottlenecks)
+    # ------------------------------------------------------------------
+
+    @torch.no_grad()
+    def benchmark_layers(
+        self,
+        x: torch.Tensor,
+        warmup: int = 25,
+        rep: int = 100,
+    ) -> list[dict]:
+        """Profile each BitLinear/BitConv2d layer individually.
+
+        Runs a forward pass first to collect the correct input tensor for
+        each wrapper, then benchmarks each with its actual input shape.
+
+        Returns a list of ``{"name": str, "type": str, "latency_ms": float}``
+        dicts sorted by latency descending.
+        """
+        self.eval()
+        # Collect input tensors for each wrapper by running a dry forward pass.
+        wrapper_inputs: dict[str, torch.Tensor] = {}
+        hooks = []
+
+        def _make_hook(name: str):
+            def _hook(module, inp, _out):
+                wrapper_inputs[name] = inp[0]
+            return _hook
+
+        for name, module in self._model.named_modules():
+            if isinstance(module, _get_wrapper_types()):
+                hooks.append(module.register_forward_hook(_make_hook(name)))
+
+        # Dry run to capture inputs
+        _ = self._model(x)
+
+        for hook in hooks:
+            hook.remove()
+
+        # Benchmark each wrapper with its actual input
+        results: list[dict] = []
+        for name, module in self._model.named_modules():
+            if isinstance(module, _get_wrapper_types()):
+                inp = wrapper_inputs.get(name, x)
+                results.append({
+                    "name": name,
+                    "type": type(module).__name__,
+                    "latency_ms": _bench_single_module(module, inp, warmup, rep),
+                })
+
+        results.sort(key=lambda r: r["latency_ms"], reverse=True)
+        return results
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _summarize_timings(timings: list[float]) -> dict:
+    """Compute summary statistics for a list of latency values (ms)."""
+    t = torch.tensor(timings)
+    return {
+        "latency_ms": float(t.mean()),
+        "std_ms": float(t.std()),
+        "min_ms": float(t.min()),
+        "max_ms": float(t.max()),
+    }
+
+
+def _bench_single_module(
+    module: nn.Module,
+    x: torch.Tensor,
+    warmup: int,
+    rep: int,
+) -> float:
+    """Profile a single module's forward pass."""
+    for _ in range(warmup):
+        _ = module(x)
+
+    if x.device.type == "cuda":
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        timings = []
+        for _ in range(rep):
+            start.record()
+            _ = module(x)
+            end.record()
+            torch.cuda.synchronize()
+            timings.append(start.elapsed_time(end))
+    else:
+        timings = []
+        for _ in range(rep):
+            t0 = time.perf_counter()
+            _ = module(x)
+            timings.append((time.perf_counter() - t0) * 1000.0)
+
+    return float(torch.tensor(timings).mean())
+
+
+def _get_wrapper_types() -> tuple[type, ...]:
+    """Import-internal helper to avoid circular imports."""
+    from .MiCoTileGen import _BitLinearWrapper, _BitConv2dWrapper
+    return (_BitLinearWrapper, _BitConv2dWrapper)

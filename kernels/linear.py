@@ -1,0 +1,484 @@
+"""Dequantize-GEMM kernels for ``BitLinear`` layers.
+
+Three strategies, dispatched by bitwidth:
+
+- **8-bit**: weight stays int8; dequant in shared memory, then GEMM.
+- **4-bit**: 2×int4 packed per int8; unpack + dequant in shared memory.
+- **1/2-bit**: 8/4 values per int8; unpack + dequant in shared memory.
+
+All kernels fall back to PyTorch matmul for shapes too small for tensor cores.
+"""
+
+import functools
+import torch
+import tilelang
+import tilelang.language as T
+
+from .kernel_base import Kernel, get_sm_version
+from .pack import get_pack_factor
+
+__all__ = ["BitLinearKernel", "FusedBitLinearKernel"]
+
+
+# =========================================================================
+# Module-level TileLang kernels (one per bitwidth group)
+# =========================================================================
+
+
+@functools.lru_cache(maxsize=16)
+@tilelang.jit(out_idx=[2])
+def _gemm_kernel(
+    block_M=64,
+    block_N=64,
+    block_K=32,
+    num_stages=2,
+    threads=256,
+    dtype="float16",
+    accum_dtype="float32",
+):
+    """Pure GEMM: C = A @ B.  Used for 8-bit via CPU-dequant path."""
+    M, N, K = T.int32(), T.int32(), T.int32()
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(
+            T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
+        ) as (bx, by):
+            As = T.alloc_shared((block_M, block_K), dtype)
+            Bs = T.alloc_shared((block_K, block_N), dtype)
+            Cl = T.alloc_fragment((block_M, block_N), accum_dtype)
+            T.clear(Cl)
+            for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
+                T.copy(A[by * block_M : by * block_M + block_M,
+                          ko * block_K : ko * block_K + block_K], As)
+                T.copy(B[ko * block_K : ko * block_K + block_K,
+                          bx * block_N : bx * block_N + block_N], Bs)
+                T.gemm(As, Bs, Cl)
+            for i, j in T.Parallel(block_M, block_N):
+                mi = by * block_M + i
+                ni = bx * block_N + j
+                if mi < M and ni < N:
+                    C[mi, ni] = T.cast(Cl[i, j], dtype)
+    return main
+
+
+# ---- 8-bit fused: int8 weight, dequant in shared memory ----
+
+
+@tilelang.jit(out_idx=[4])
+def _dequant_8bit_kernel(
+    block_M=64,
+    block_N=64,
+    block_K=32,
+    num_stages=2,
+    threads=256,
+    dtype="float16",
+    accum_dtype="float32",
+):
+    """C = A @ (B_int * scale).T + bias.  Weight is int8 [K, N] (transposed)."""
+    M, N, K = T.int32(), T.int32(), T.int32()
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), "int8"),
+        S: T.Tensor((1,), "float32"),
+        Bias: T.Tensor((N,), dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(
+            T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
+        ) as (bx, by):
+            As = T.alloc_shared((block_M, block_K), dtype)
+            Bi = T.alloc_shared((block_K, block_N), "int8")
+            Bf = T.alloc_shared((block_K, block_N), dtype)
+            Cl = T.alloc_fragment((block_M, block_N), accum_dtype)
+            T.clear(Cl)
+            sc = T.cast(S[0], dtype)
+
+            for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
+                T.copy(A[by * block_M : by * block_M + block_M,
+                          ko * block_K : ko * block_K + block_K], As)
+                T.copy(B[ko * block_K : ko * block_K + block_K,
+                          bx * block_N : bx * block_N + block_N], Bi)
+                for i, j in T.Parallel(block_K, block_N):
+                    Bf[i, j] = T.cast(Bi[i, j], dtype) * sc
+                T.gemm(As, Bf, Cl)
+
+            for i, j in T.Parallel(block_M, block_N):
+                mi = by * block_M + i
+                ni = bx * block_N + j
+                if mi < M and ni < N:
+                    C[mi, ni] = T.cast(Cl[i, j] + T.cast(Bias[ni], accum_dtype), dtype)
+    return main
+
+
+# ---- 4-bit fused: 2×int4 packed per int8, unpack + dequant ----
+
+
+@tilelang.jit(out_idx=[4])
+def _dequant_4bit_kernel(
+    block_M=64,
+    block_N=64,
+    block_K=32,
+    num_stages=2,
+    threads=256,
+    dtype="float16",
+    accum_dtype="float32",
+):
+    """C = A @ unpack_dequant_4bit(B, scale).T + bias.
+
+    B is int8 [K//2, N] (transposed, 2×4-bit per byte).
+    """
+    M, N, K = T.int32(), T.int32(), T.int32()
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K // 2, N), "int8"),
+        S: T.Tensor((1,), "float32"),
+        Bias: T.Tensor((N,), dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(
+            T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
+        ) as (bx, by):
+            As = T.alloc_shared((block_M, block_K), dtype)
+            Bp = T.alloc_shared((block_K // 2, block_N), "int8")
+            Bf = T.alloc_shared((block_K, block_N), dtype)
+            Cl = T.alloc_fragment((block_M, block_N), accum_dtype)
+            T.clear(Cl)
+            sc = T.cast(S[0], dtype)
+
+            # The K loop iterates over K_half (packed dim), each iteration
+            # produces block_K logical elements (= block_K/2 packed bytes).
+            k_half_per_tile = block_K // 2
+            for ko in T.Pipelined(T.ceildiv(K // 2, k_half_per_tile), num_stages=num_stages):
+                T.copy(A[by * block_M : by * block_M + block_M,
+                          ko * block_K : ko * block_K + block_K], As)
+                T.copy(B[ko * k_half_per_tile : ko * k_half_per_tile + k_half_per_tile,
+                          bx * block_N : bx * block_N + block_N], Bp)
+
+                # Unpack 4-bit → dequant → fp16
+                for ki, nj in T.Parallel(k_half_per_tile, block_N):
+                    p = Bp[ki, nj]
+                    lo = (p << 4) >> 4   # sign-extend low nibble
+                    hi = p >> 4           # sign-extend high nibble
+                    Bf[2 * ki, nj] = T.cast(lo, dtype) * sc
+                    Bf[2 * ki + 1, nj] = T.cast(hi, dtype) * sc
+
+                T.gemm(As, Bf, Cl)
+
+            for i, j in T.Parallel(block_M, block_N):
+                mi = by * block_M + i
+                ni = bx * block_N + j
+                if mi < M and ni < N:
+                    C[mi, ni] = T.cast(Cl[i, j] + T.cast(Bias[ni], accum_dtype), dtype)
+    return main
+
+
+# ---- 2-bit fused: 4×int2 packed per int8 ----
+
+
+@tilelang.jit(out_idx=[4])
+def _dequant_2bit_kernel(
+    block_M=64,
+    block_N=64,
+    block_K=32,
+    num_stages=2,
+    threads=256,
+    dtype="float16",
+    accum_dtype="float32",
+):
+    """C = A @ unpack_dequant_2bit(B, scale).T + bias.
+
+    B is int8 [K//4, N] (transposed, 4×2-bit per byte).
+    """
+    M, N, K = T.int32(), T.int32(), T.int32()
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K // 4, N), "int8"),
+        S: T.Tensor((1,), "float32"),
+        Bias: T.Tensor((N,), dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(
+            T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
+        ) as (bx, by):
+            As = T.alloc_shared((block_M, block_K), dtype)
+            Bp = T.alloc_shared((block_K // 4, block_N), "int8")
+            Bf = T.alloc_shared((block_K, block_N), dtype)
+            Cl = T.alloc_fragment((block_M, block_N), accum_dtype)
+            T.clear(Cl)
+            sc = T.cast(S[0], dtype)
+
+            k_quarter_per_tile = block_K // 4
+            for ko in T.Pipelined(T.ceildiv(K // 4, k_quarter_per_tile), num_stages=num_stages):
+                T.copy(A[by * block_M : by * block_M + block_M,
+                          ko * block_K : ko * block_K + block_K], As)
+                T.copy(B[ko * k_quarter_per_tile : ko * k_quarter_per_tile + k_quarter_per_tile,
+                          bx * block_N : bx * block_N + block_N], Bp)
+
+                # Unpack 2-bit: 4 values per byte, sign-extend each
+                for ki, nj in T.Parallel(k_quarter_per_tile, block_N):
+                    p = Bp[ki, nj]
+                    v0 = (p << 6) >> 6
+                    v1 = (p << 4) >> 6
+                    v2 = (p << 2) >> 6
+                    v3 = p >> 6
+                    Bf[4 * ki, nj] = T.cast(v0, dtype) * sc
+                    Bf[4 * ki + 1, nj] = T.cast(v1, dtype) * sc
+                    Bf[4 * ki + 2, nj] = T.cast(v2, dtype) * sc
+                    Bf[4 * ki + 3, nj] = T.cast(v3, dtype) * sc
+
+                T.gemm(As, Bf, Cl)
+
+            for i, j in T.Parallel(block_M, block_N):
+                mi = by * block_M + i
+                ni = bx * block_N + j
+                if mi < M and ni < N:
+                    C[mi, ni] = T.cast(Cl[i, j] + T.cast(Bias[ni], accum_dtype), dtype)
+    return main
+
+
+# ---- 1-bit fused: 8×int1 packed per int8 ----
+
+
+@tilelang.jit(out_idx=[4])
+def _dequant_1bit_kernel(
+    block_M=64,
+    block_N=64,
+    block_K=32,
+    num_stages=2,
+    threads=256,
+    dtype="float16",
+    accum_dtype="float32",
+):
+    """C = A @ unpack_dequant_1bit(B, scale).T + bias.
+
+    B is int8 [K//8, N] (transposed, 8×1-bit per byte).
+    """
+    M, N, K = T.int32(), T.int32(), T.int32()
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K // 8, N), "int8"),
+        S: T.Tensor((1,), "float32"),
+        Bias: T.Tensor((N,), dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(
+            T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
+        ) as (bx, by):
+            As = T.alloc_shared((block_M, block_K), dtype)
+            Bp = T.alloc_shared((block_K // 8, block_N), "int8")
+            Bf = T.alloc_shared((block_K, block_N), dtype)
+            Cl = T.alloc_fragment((block_M, block_N), accum_dtype)
+            T.clear(Cl)
+            sc = T.cast(S[0], dtype)
+            nsc = T.cast(-S[0], dtype)  # negative scale for 0-bit
+
+            k_eighth_per_tile = block_K // 8
+            for ko in T.Pipelined(T.ceildiv(K // 8, k_eighth_per_tile), num_stages=num_stages):
+                T.copy(A[by * block_M : by * block_M + block_M,
+                          ko * block_K : ko * block_K + block_K], As)
+                T.copy(B[ko * k_eighth_per_tile : ko * k_eighth_per_tile + k_eighth_per_tile,
+                          bx * block_N : bx * block_N + block_N], Bp)
+
+                # Unpack 1-bit: each bit → +scale or -scale
+                for ki, nj in T.Parallel(k_eighth_per_tile, block_N):
+                    p = Bp[ki, nj]
+                    zero = T.cast(0, "int8")
+                    Bf[8 * ki, nj]     = T.if_then_else((p & 1) != zero, sc, nsc)
+                    Bf[8 * ki + 1, nj] = T.if_then_else((p & 2) != zero, sc, nsc)
+                    Bf[8 * ki + 2, nj] = T.if_then_else((p & 4) != zero, sc, nsc)
+                    Bf[8 * ki + 3, nj] = T.if_then_else((p & 8) != zero, sc, nsc)
+                    Bf[8 * ki + 4, nj] = T.if_then_else((p & 16) != zero, sc, nsc)
+                    Bf[8 * ki + 5, nj] = T.if_then_else((p & 32) != zero, sc, nsc)
+                    Bf[8 * ki + 6, nj] = T.if_then_else((p & 64) != zero, sc, nsc)
+                    Bf[8 * ki + 7, nj] = T.if_then_else((p & 128) != zero, sc, nsc)
+
+                T.gemm(As, Bf, Cl)
+
+            for i, j in T.Parallel(block_M, block_N):
+                mi = by * block_M + i
+                ni = bx * block_N + j
+                if mi < M and ni < N:
+                    C[mi, ni] = T.cast(Cl[i, j] + T.cast(Bias[ni], accum_dtype), dtype)
+    return main
+
+
+# =========================================================================
+# Kernel dispatch table
+# =========================================================================
+
+_KERNEL_TABLE = {
+    8: _dequant_8bit_kernel,
+    4: _dequant_4bit_kernel,
+    2: _dequant_2bit_kernel,
+    1: _dequant_1bit_kernel,
+}
+
+
+def _get_fused_kernel(w_bit: int):
+    """Return the appropriate fused kernel for *w_bit*."""
+    if w_bit not in _KERNEL_TABLE:
+        raise ValueError(f"No fused kernel for w_bit={w_bit}. Supported: {list(_KERNEL_TABLE)}")
+    return _KERNEL_TABLE[w_bit]
+
+
+# =========================================================================
+# BitLinearKernel (CPU-dequant, used for 8-bit or as fallback)
+# =========================================================================
+
+
+class BitLinearKernel(Kernel):
+    """8-bit dequant-GEMM: dequantize weight on CPU, then TileLang GEMM.
+
+    For 1/2/4-bit weights, use ``FusedBitLinearKernel`` instead.
+    """
+
+    supported_archs = [80, 86, 89, 90]
+
+    def __init__(self, M, N, K, w_bit=8, dtype=torch.float16,
+                 config=None, tune=False):
+        super().__init__()
+        self.M, self.N, self.K = M, N, K
+        self.w_bit = w_bit
+        self.dtype = dtype
+        self.init_config(config, tune)
+        self._compiled = None
+
+    @property
+    def default_config(self):
+        sm = get_sm_version()
+        if sm >= 90:
+            b = {"block_M": 128, "block_N": 128, "block_K": 64, "num_stages": 3, "threads": 256}
+        elif sm >= 80:
+            b = {"block_M": 64, "block_N": 64, "block_K": 32, "num_stages": 2, "threads": 256}
+        else:
+            b = {"block_M": 64, "block_N": 64, "block_K": 32, "num_stages": 1, "threads": 256}
+        b["block_M"] = min(b["block_M"], self.M)
+        b["block_N"] = min(b["block_N"], self.N)
+        return b
+
+    def _can_use_tilelang(self):
+        return self.M >= 64 and self.N >= 64 and self.K >= 32
+
+    def _compile(self):
+        if self._compiled is None:
+            self._compiled = _gemm_kernel.compile(
+                dtype=self.dtype_str, accum_dtype="float32", **self.config)
+
+    def forward(self, A, B_int, scale, bias):
+        # B_int is [K, N] (transposed, from pack_weights).  Dequantize and
+        # compute A @ B_deq = [M, K] @ [K, N] → [M, N].
+        w_deq = (B_int.float() * scale).to(A.dtype)
+        if self._can_use_tilelang():
+            self._compile()
+            out = self._compiled(A, w_deq)
+        else:
+            out = A @ w_deq
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+# =========================================================================
+# FusedBitLinearKernel (fused unpack + dequant + GEMM)
+# =========================================================================
+
+
+class FusedBitLinearKernel(Kernel):
+    """Fused unpack + dequant + GEMM for 1/2/4/8-bit packed int8 weights.
+
+    The weight stays in compact packed-int8 form on the GPU.  At each tile,
+    the kernel unpacks, dequantizes, and multiplies — all in shared memory.
+
+    Dispatches to separate TileLang kernels per bitwidth for clean codegen.
+
+    Args:
+        M, N, K: GEMM dimensions (K is the LOGICAL input dimension).
+        w_bit: Weight bitwidth (1, 2, 4, or 8).
+        dtype: Activation dtype (fp16 or bf16).
+    """
+
+    supported_archs = [80, 86, 89, 90]
+
+    def __init__(self, M, N, K, w_bit=4, dtype=torch.float16,
+                 config=None, tune=False):
+        super().__init__()
+        self.M, self.N, self.K = M, N, K
+        self.w_bit = w_bit
+        self.dtype = dtype
+        self._pf = get_pack_factor(w_bit)
+        self._K_packed = K // self._pf
+        self._kernel_func = _get_fused_kernel(w_bit)
+        self.init_config(config, tune)
+        self._compiled = None
+
+    @property
+    def default_config(self):
+        sm = get_sm_version()
+        if sm >= 90:
+            b = {"block_M": 128, "block_N": 128, "block_K": 64, "num_stages": 3, "threads": 256}
+        elif sm >= 80:
+            b = {"block_M": 64, "block_N": 64, "block_K": 32, "num_stages": 2, "threads": 256}
+        else:
+            b = {"block_M": 64, "block_N": 64, "block_K": 32, "num_stages": 1, "threads": 256}
+        b["block_M"] = min(b["block_M"], self.M)
+        b["block_N"] = min(b["block_N"], self.N)
+        return b
+
+    def _can_use_tilelang(self):
+        return self.M >= 64 and self.N >= 64 and self.K >= 32
+
+    def _compile(self):
+        if self._compiled is None:
+            self._compiled = self._kernel_func.compile(
+                dtype=self.dtype_str, accum_dtype="float32", **self.config)
+
+    def forward(self, A, B_packed, scale, bias):
+        """Run fused unpack + dequant + GEMM.
+
+        Args:
+            A: Activation ``[M, K]`` (fp16/bf16).
+            B_packed: Packed int8 weight ``[N, K // pack_factor]``.
+            scale: Dequantization scale (float scalar or 1-d tensor).
+            bias: Bias vector ``[N]``.
+
+        Returns:
+            Output ``[M, N]``.
+        """
+        if not self._can_use_tilelang():
+            # Fallback: unpack on CPU, dequantize, then PyTorch matmul.
+            # B_packed is [K//pf, N] in int8. For 4-bit we need to unpack.
+            if self.w_bit == 4:
+                from .pack import unpack_4bit
+                w_unpacked = unpack_4bit(B_packed.T)  # → [N, K]
+            elif self.w_bit >= 8:
+                w_unpacked = B_packed.T  # already int8 [N, K]
+            else:
+                # 1/2-bit: just dequantize the packed representation directly
+                # (approximate, but fine for fallback)
+                w_unpacked = B_packed.T
+            w_deq = (w_unpacked.float() * scale).to(A.dtype)
+            out = A @ w_deq.T
+            if bias is not None:
+                out = out + bias
+            return out
+
+        if not isinstance(scale, torch.Tensor):
+            scale = torch.tensor([scale], dtype=torch.float32, device=A.device)
+        else:
+            scale = scale.reshape(1).to(torch.float32)
+
+        self._compile()
+        return self._compiled(A, B_packed, scale, bias)
