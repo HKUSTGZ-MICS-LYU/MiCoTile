@@ -15,7 +15,10 @@ import torch.nn as nn
 from MiCoQLayers import BitLinear, BitConv2d, activation_nquant, activation_nquant_2d
 from MiCoMisc import AttentionScore
 
-from .kernels.linear import BitLinearKernel, FusedBitLinearKernel
+from .kernels.linear import (
+    BitLinearKernel, FusedBitLinearKernel, Int8BitLinearKernel,
+    activation_to_int8,
+)
 from .kernels.conv2d import BitConv2dKernel, FusedBitConv2dKernel
 from .kernels.flash_attention import FlashAttentionKernel
 from .kernels.pack import pack_weights, get_pack_factor
@@ -36,12 +39,13 @@ class _BitLinearWrapper(nn.Module):
     Falls back to PyTorch for shapes too small for tensor cores.
     """
 
-    def __init__(self, module: BitLinear) -> None:
+    def __init__(self, module: BitLinear, use_int8_gemm: bool = True) -> None:
         super().__init__()
         self.in_features = module.in_features
         self.out_features = module.out_features
         self.w_bit = int(module.qtype)
         self.act_q = int(module.act_q)
+        self._use_int8_gemm = use_int8_gemm and self.w_bit >= 8
 
         # Ensure quantized weights exist
         if module.qw is None:
@@ -65,7 +69,13 @@ class _BitLinearWrapper(nn.Module):
                 qw,
                 (0, self.K_pad - K_orig, 0, self.N_pad - self.out_features),
             )
-        self._qw_packed, self._pack_factor = pack_weights(qw, self.w_bit)
+        # For INT8 GEMM (w_bit >= 8): store as [N, K] raw int8 (no transpose).
+        # For fused (w_bit < 8): pack to [K//pf, N] via pack_weights.
+        if self.w_bit >= 8:
+            self._qw_packed = qw.round().to(torch.int8)  # [N, K]
+            self._pack_factor = 1
+        else:
+            self._qw_packed, self._pack_factor = pack_weights(qw, self.w_bit)
         self.register_buffer("qw_packed", self._qw_packed)
         self.register_buffer("qw_scale", scale)
 
@@ -94,10 +104,16 @@ class _BitLinearWrapper(nn.Module):
                                      w_bit=self.w_bit, dtype=dtype)
             if k._can_use_tilelang():
                 k._compile()
+        elif self._use_int8_gemm:
+            k = Int8BitLinearKernel(M=M, N=self.N_pad, K=self.K_pad,
+                                    dtype=dtype)
+            if k._can_use_tilelang():
+                k._compile()
         else:
-            # 8-bit uses PyTorch matmul — no TileLang JIT needed
             k = BitLinearKernel(M=M, N=self.N_pad, K=self.K_pad,
                                 w_bit=8, dtype=dtype)
+            if k._can_use_tilelang():
+                k._compile()
         self._compiled[key] = k
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -106,14 +122,24 @@ class _BitLinearWrapper(nn.Module):
         if x.dim() > 2:
             x = x.reshape(-1, x.shape[-1])
 
-        x = activation_nquant(x, self.act_q)
         M, K = x.shape
-
         key = (M, K, x.dtype)
         if key not in self._compiled:
             self.compile_for_shape(M, K, x.dtype)
         kernel = self._compiled[key]
-        out = kernel(x, self.qw_packed, self.qw_scale, self.bias)
+
+        if self._use_int8_gemm and self.w_bit >= 8:
+            # INT8 Tensor Core path: quantize activation → int8 GEMM → dequant
+            x_int8, act_scale = activation_to_int8(x, self.act_q)
+            out_int32 = kernel(x_int8, self.qw_packed)      # [M, N] int32
+            out = (out_int32.float() * act_scale * self.qw_scale).to(x.dtype)
+            out = out + self.bias
+        elif self._use_fused:
+            x = activation_nquant(x, self.act_q)
+            out = kernel(x, self.qw_packed, self.qw_scale, self.bias)
+        else:
+            x = activation_nquant(x, self.act_q)
+            out = kernel(x, self.qw_packed, self.qw_scale, self.bias)
 
         if self._needs_n_slice:
             out = out[:, : self.out_features]
@@ -300,14 +326,14 @@ class _FlashAttentionWrapper(nn.Module):
 
     def compile_for_shape(self, B: int, H: int, N: int, D: int,
                           dtype: torch.dtype) -> None:
-        """Pre-compile the kernel for a specific shape."""
-        key = (B, H, N, D, dtype)
+        """Pre-compile the kernel for a specific shape (B is dynamic)."""
+        key = (H, N, D, dtype)
         if key in self._compiled:
             return
         k = FlashAttentionKernel(B=B, H=H, N=N, D=D, dtype=dtype)
         k._compile()
         self._compiled[key] = k
-        self._pre_compiled = k  # most common case: single shape
+        self._pre_compiled = k
 
     def forward(self, q: torch.Tensor, k: torch.Tensor,
                 v: torch.Tensor) -> torch.Tensor:
@@ -320,7 +346,8 @@ class _FlashAttentionWrapper(nn.Module):
             Output tensor of shape ``[B, N, H, D]``.
         """
         B, H, N, D = q.shape
-        key = (B, H, N, D, q.dtype)
+        # Cache key by (H, N, D) — batch is dynamic.
+        key = (H, N, D, q.dtype)
 
         if self._pre_compiled is not None:
             kernel = self._pre_compiled
@@ -331,8 +358,12 @@ class _FlashAttentionWrapper(nn.Module):
             kernel._compile()
             self._compiled[key] = kernel
 
-        # FlashAttentionKernel.forward already returns [B, N, H, D].
-        return kernel(q.contiguous(), k.contiguous(), v.contiguous())
+        # Kernel expects fp16; CCT model uses fp32 by default.
+        # Convert to fp16 for kernel, then cast output back to match input.
+        in_dtype = q.dtype
+        q_f16, k_f16, v_f16 = q.half(), k.half(), v.half()
+        out = kernel(q_f16, k_f16, v_f16)  # [B, N, H, D] fp16
+        return out.to(in_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -356,7 +387,8 @@ class MiCoTileGen:
     """
 
     def generate(self, model: nn.Module,
-                 example_input: torch.Tensor | None = None) -> MiCoTileModule:
+                 example_input: torch.Tensor | None = None,
+                 use_int8_gemm: bool = True) -> MiCoTileModule:
         """Walk *model* and replace quantized layers with TileLang wrappers.
 
         The model is deep-copied so the original is not modified. Only
@@ -369,6 +401,8 @@ class MiCoTileGen:
         Args:
             model: A model with ``set_qscheme`` already applied.
             example_input: Optional example input tensor for eager compilation.
+            use_int8_gemm: Use INT8 Tensor Core GEMM for 8-bit Linear
+                (True) or fall back to dequant-in-SMEM fp16 GEMM (False).
 
         Returns:
             A ``MiCoTileModule`` wrapping the patched model.
@@ -377,7 +411,7 @@ class MiCoTileGen:
         model.eval()
 
         # Recursively replace BitLinear / BitConv2d submodules.
-        _patch_module(model)
+        _patch_module(model, use_int8_gemm=use_int8_gemm)
 
         # Eagerly compile all kernels using the example input shape
         if example_input is not None:
@@ -391,11 +425,12 @@ class MiCoTileGen:
 # ---------------------------------------------------------------------------
 
 
-def _patch_module(module: nn.Module) -> None:
+def _patch_module(module: nn.Module, use_int8_gemm: bool = True) -> None:
     """Walk *module* children and replace quantized/attention layers in-place."""
     for name, child in module.named_children():
         if isinstance(child, BitLinear):
-            setattr(module, name, _BitLinearWrapper(child))
+            setattr(module, name, _BitLinearWrapper(child,
+                                                     use_int8_gemm=use_int8_gemm))
         elif isinstance(child, BitConv2d):
             setattr(module, name, _BitConv2dWrapper(child))
         elif isinstance(child, AttentionScore) and not isinstance(
@@ -403,7 +438,7 @@ def _patch_module(module: nn.Module) -> None:
         ):
             setattr(module, name, _FlashAttentionWrapper(child))
         else:
-            _patch_module(child)  # recurse into containers (Sequential, etc.)
+            _patch_module(child, use_int8_gemm=use_int8_gemm)
 
 
 def _pre_compile_wrappers(model: nn.Module, example_input: torch.Tensor) -> None:

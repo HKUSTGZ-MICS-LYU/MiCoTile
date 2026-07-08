@@ -17,12 +17,102 @@ import tilelang.language as T
 from .kernel_base import Kernel, get_sm_version
 from .pack import get_pack_factor
 
-__all__ = ["BitLinearKernel", "FusedBitLinearKernel"]
+__all__ = ["BitLinearKernel", "FusedBitLinearKernel", "Int8BitLinearKernel"]
 
 
 # =========================================================================
-# Module-level TileLang kernels (one per bitwidth group)
+# Activation quantization helpers
 # =========================================================================
+
+
+def activation_to_int8(x: torch.Tensor, qbit: int = 8):
+    """Quantize activation to real int8 (not fake-quant float).
+
+    Returns ``(x_int8, scale)`` where *x_int8* is int8 and *scale* is
+    the per-tensor dequantization scale.
+    """
+    if qbit >= 8:
+        x_absmax = x.abs().max(dim=-1, keepdim=True).values
+        scale = 127.0 / x_absmax.clamp_(min=1e-5)
+        x_int = (x * scale).round().clamp_(-128, 127).to(torch.int8)
+        inv_scale = x_absmax / 127.0
+    elif qbit == 2:
+        x_absmean = x.abs().mean(dim=-1, keepdim=True)
+        scale = 1.0 / x_absmean.clamp_(min=1e-5)
+        x_int = (x * scale).round().clamp_(-2, 1).to(torch.int8)
+        inv_scale = x_absmean
+    elif qbit == 1:
+        x_absmean = x.abs().mean(dim=-1, keepdim=True)
+        x_int = x.sign().to(torch.int8)
+        x_int = torch.where(x_int == 0, -torch.ones_like(x_int), x_int)
+        inv_scale = x_absmean
+    else:
+        x_absmax = x.abs().max(dim=-1, keepdim=True).values
+        bound = 2 ** (qbit - 1) - 1
+        scale = bound / x_absmax.clamp_(min=1e-5)
+        x_int = (x * scale).round().clamp_(-bound - 1, bound).to(torch.int8)
+        inv_scale = x_absmax / bound
+    return x_int, inv_scale
+
+
+# =========================================================================
+# Module-level TileLang kernels
+# =========================================================================
+
+
+# ---- INT8 Tensor Core GEMM (int8×int8→int32) ----
+
+
+@tilelang.jit(out_idx=[2])
+def _int8_gemm_kernel(
+    block_M=64,
+    block_N=64,
+    block_K=64,
+    num_stages=2,
+    threads=128,
+):
+    """INT8 Tensor Core GEMM: C_int32 = A_int8 @ B_int8^T.
+
+    Uses m16n8k32 tensor core atoms.  block_K=64 for int8 swizzle
+    alignment (shape[-1]*8==512).
+    """
+    M, N, K = T.int32(), T.int32(), T.int32()
+
+    @T.prim_func
+    def int8_gemm(
+        A: T.Tensor((M, K), "int8"),
+        B: T.Tensor((N, K), "int8"),
+        C: T.Tensor((M, N), "int32"),
+    ):
+        with T.Kernel(
+            T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
+        ) as (bx, by):
+            As = T.alloc_shared((block_M, block_K), "int8")
+            Bs = T.alloc_shared((block_N, block_K), "int8")
+            Cl = T.alloc_fragment((block_M, block_N), "int32")
+            T.clear(Cl)
+            for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
+                T.copy(
+                    A[by * block_M : by * block_M + block_M,
+                      ko * block_K : ko * block_K + block_K],
+                    As,
+                )
+                T.copy(
+                    B[bx * block_N : bx * block_N + block_N,
+                      ko * block_K : ko * block_K + block_K],
+                    Bs,
+                )
+                T.gemm(As, Bs, Cl, transpose_B=True)
+            for i, j in T.Parallel(block_M, block_N):
+                mi = by * block_M + i
+                nj = bx * block_N + j
+                if mi < M and nj < N:
+                    C[mi, nj] = Cl[i, j]
+
+    return int8_gemm
+
+
+# ---- fp16 GEMM (for 8-bit CPU-dequant fallback) ----
 
 
 @tilelang.jit(out_idx=[2])
@@ -339,12 +429,15 @@ def _get_fused_kernel(w_bit: int):
 
 
 class BitLinearKernel(Kernel):
-    """8-bit dequant-GEMM: dequantize weight on CPU, then TileLang GEMM.
+    """8-bit fused dequant-GEMM.
 
-    For 1/2/4-bit weights, use ``FusedBitLinearKernel`` instead.
+    Weight stays in int8 on GPU.  Kernel loads int8 tile → dequant in
+    shared memory → T.gemm.  Uses ``_dequant_8bit_kernel`` for fused
+    int8→fp16 conversion, avoiding a separate CPU dequant pass.
     """
 
     supported_archs = [80, 86, 89, 90]
+    _compiled_cache: dict[tuple, object] = {}
 
     def __init__(self, M, N, K, w_bit=8, dtype=torch.float16,
                  config=None, tune=False):
@@ -373,18 +466,112 @@ class BitLinearKernel(Kernel):
 
     def _compile(self):
         if self._compiled is None:
-            self._compiled = _gemm_kernel.compile(
-                dtype=self.dtype_str, accum_dtype="float32", **self.config)
+            # Class-level cache: same shapes share one compiled kernel.
+            key = (self.M, self.N, self.K, self.dtype_str,
+                   tuple(sorted(self.config.items())))
+            cached = BitLinearKernel._compiled_cache.get(key)
+            if cached is not None:
+                self._compiled = cached
+            else:
+                self._compiled = _dequant_8bit_kernel.compile(
+                    dtype=self.dtype_str, accum_dtype="float32", **self.config)
+                BitLinearKernel._compiled_cache[key] = self._compiled
 
     def forward(self, A, B_int, scale, bias):
-        # 8-bit CPU-dequant: weight is already fp16 after dequant.
-        # PyTorch matmul is faster than a separate TileLang GEMM launch
-        # and avoids cache conflicts from shared _gemm_kernel.
-        w_deq = (B_int.float() * scale).to(A.dtype)
-        out = A @ w_deq
-        if bias is not None:
-            out = out + bias
+        """Fused 8-bit dequant GEMM (dequant-in-SMEM fp16).
+
+        Args:
+            A: Activation [M, K] (fp16/bf16).
+            B_int: Quantized weight [N, K] (int8, from wrapper's raw store).
+            scale: Dequant scale (float scalar).
+            bias: Bias [N] (same dtype as A).
+
+        Returns:
+            Output [M, N].
+        """
+        if self._can_use_tilelang():
+            self._compile()
+            if not isinstance(scale, torch.Tensor):
+                scale = torch.tensor([scale], dtype=torch.float32, device=A.device)
+            else:
+                scale = scale.reshape(1).to(torch.float32)
+            # _dequant_8bit_kernel expects B as [K, N] int8 (transposed).
+            out = self._compiled(A, B_int.T.contiguous(), scale, bias)
+        else:
+            # B_int is [N, K]; PyTorch matmul needs [K, N].
+            w_deq = (B_int.float() * scale).to(A.dtype)
+            out = A @ w_deq.T
+            if bias is not None:
+                out = out + bias
         return out
+
+
+# =========================================================================
+# Int8BitLinearKernel (INT8 Tensor Core GEMM: int8×int8→int32→dequant)
+# =========================================================================
+
+
+class Int8BitLinearKernel(Kernel):
+    """INT8 Tensor Core GEMM: A_int8 @ B_int8^T → C_int32 → dequant.
+
+    Uses NVIDIA INT8 Tensor Cores (m16n8k32) via ``T.gemm``.
+    Activation and weight stay in int8; only the final result is
+    dequantized to fp16/bf16.  2× memory bandwidth vs fp16.
+
+    Args:
+        M, N, K: GEMM dimensions.
+        dtype: Output dtype (fp16 or bf16).
+    """
+
+    supported_archs = [80, 86, 89, 90]
+    _compiled_cache: dict[tuple, object] = {}
+
+    def __init__(self, M, N, K, dtype=torch.float16, config=None, tune=False):
+        super().__init__()
+        self.M, self.N, self.K = M, N, K
+        self.dtype = dtype
+        self.init_config(config, tune)
+        self._compiled = None
+
+    @property
+    def default_config(self):
+        sm = get_sm_version()
+        if sm >= 80:
+            b = {"block_M": 64, "block_N": 64, "block_K": 64,
+                 "num_stages": 2, "threads": 128}
+        else:
+            b = {"block_M": 64, "block_N": 64, "block_K": 64,
+                 "num_stages": 1, "threads": 128}
+        b["block_M"] = min(b["block_M"], self.M)
+        b["block_N"] = min(b["block_N"], self.N)
+        return b
+
+    def _can_use_tilelang(self):
+        return self.M >= 16 and self.N >= 16 and self.K >= 32
+
+    def _compile(self):
+        if self._compiled is None:
+            key = (self.M, self.N, self.K,
+                   tuple(sorted(self.config.items())))
+            cached = Int8BitLinearKernel._compiled_cache.get(key)
+            if cached is not None:
+                self._compiled = cached
+            else:
+                self._compiled = _int8_gemm_kernel(**self.config)
+                Int8BitLinearKernel._compiled_cache[key] = self._compiled
+
+    def forward(self, A_int8, B_int8):
+        """Run INT8 Tensor Core GEMM.
+
+        Args:
+            A_int8: Activation [M, K] (int8).
+            B_int8: Weight [N, K] (int8, stored as from pack_weights).
+
+        Returns:
+            Output [M, N] (int32 accumulator).
+        """
+        self._compile()
+        return self._compiled(A_int8, B_int8.contiguous())
 
 
 # =========================================================================

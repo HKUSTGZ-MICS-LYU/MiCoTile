@@ -50,7 +50,15 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--check", action="store_true",
-        help="Check correctness vs PyTorch native.",
+        help="Check correctness vs PyTorch native on a single batch.",
+    )
+    parser.add_argument(
+        "--test", action="store_true",
+        help="Run full test set and report accuracy for both PyTorch and TileLang.",
+    )
+    parser.add_argument(
+        "--int8-gemm", action=argparse.BooleanOptionalAction, default=True,
+        help="Use INT8 Tensor Core GEMM for 8-bit linear layers (default: on).",
     )
     parser.add_argument(
         "--device", type=str, default="cuda",
@@ -102,8 +110,10 @@ def main(argv: list[str] | None = None) -> None:
     # ------------------------------------------------------------------
     print("Generating TileLang module...")
     t0 = time.perf_counter()
+    print(f"INT8 Tensor Core GEMM: {'ON' if args.int8_gemm else 'OFF'}")
     gen = MiCoTileGen()
-    tile_module = gen.generate(model, example_input=example_input)
+    tile_module = gen.generate(model, example_input=example_input,
+                               use_int8_gemm=args.int8_gemm)
     tile_module.to(device)
     gen_time = time.perf_counter() - t0
     print(f"Generated in {gen_time:.2f}s")
@@ -175,6 +185,45 @@ def main(argv: list[str] | None = None) -> None:
         layer_stats = tile_module.benchmark_layers(example_input, warmup=25, rep=100)
         for entry in layer_stats[:10]:
             print(f"  {entry['name']:40s} {entry['type']:25s} {entry['latency_ms']:.4f} ms")
+
+    # ------------------------------------------------------------------
+    # 6. Full test-set accuracy
+    # ------------------------------------------------------------------
+    if args.test:
+        print("Evaluating accuracy on full test set...")
+        total, ref_correct, tile_correct = 0, 0, 0
+
+        with torch.no_grad():
+            for batch_x, batch_y in test_loader:
+                batch_x, batch_y = batch_x.to(device), batch_y.to(device)
+
+                ref_out = model(batch_x)
+                tile_out = tile_module(batch_x)
+
+                if isinstance(ref_out, tuple):
+                    ref_out = ref_out[0]
+                if isinstance(tile_out, tuple):
+                    tile_out = tile_out[0]
+
+                ref_pred = ref_out.argmax(dim=-1)
+                tile_pred = tile_out.argmax(dim=-1)
+
+                total += batch_y.size(0)
+                ref_correct += (ref_pred == batch_y).sum().item()
+                tile_correct += (tile_pred == batch_y).sum().item()
+
+        ref_acc = ref_correct / total * 100
+        tile_acc = tile_correct / total * 100
+        gap = ref_acc - tile_acc
+
+        print(f"  Samples:     {total}")
+        print(f"  PyTorch:     {ref_acc:.2f}%")
+        print(f"  TileLang:    {tile_acc:.2f}%")
+        print(f"  Gap:         {gap:+.2f}%")
+        if abs(gap) < 1.0:
+            print("  ✓ Accuracy preserved")
+        else:
+            print("  ✗ Accuracy gap > 1%")
 
 
 if __name__ == "__main__":
