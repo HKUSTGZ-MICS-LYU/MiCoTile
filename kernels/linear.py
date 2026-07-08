@@ -25,7 +25,6 @@ __all__ = ["BitLinearKernel", "FusedBitLinearKernel"]
 # =========================================================================
 
 
-@functools.lru_cache(maxsize=16)
 @tilelang.jit(out_idx=[2])
 def _gemm_kernel(
     block_M=64,
@@ -40,7 +39,7 @@ def _gemm_kernel(
     M, N, K = T.int32(), T.int32(), T.int32()
 
     @T.prim_func
-    def main(
+    def gemm(
         A: T.Tensor((M, K), dtype),
         B: T.Tensor((K, N), dtype),
         C: T.Tensor((M, N), dtype),
@@ -63,7 +62,7 @@ def _gemm_kernel(
                 ni = bx * block_N + j
                 if mi < M and ni < N:
                     C[mi, ni] = T.cast(Cl[i, j], dtype)
-    return main
+    return gemm
 
 
 # ---- 8-bit fused: int8 weight, dequant in shared memory ----
@@ -83,7 +82,7 @@ def _dequant_8bit_kernel(
     M, N, K = T.int32(), T.int32(), T.int32()
 
     @T.prim_func
-    def main(
+    def dequant_8bit(
         A: T.Tensor((M, K), dtype),
         B: T.Tensor((K, N), "int8"),
         S: T.Tensor((1,), "float32"),
@@ -114,7 +113,7 @@ def _dequant_8bit_kernel(
                 ni = bx * block_N + j
                 if mi < M and ni < N:
                     C[mi, ni] = T.cast(Cl[i, j] + T.cast(Bias[ni], accum_dtype), dtype)
-    return main
+    return dequant_8bit
 
 
 # ---- 4-bit fused: 2×int4 packed per int8, unpack + dequant ----
@@ -137,7 +136,7 @@ def _dequant_4bit_kernel(
     M, N, K = T.int32(), T.int32(), T.int32()
 
     @T.prim_func
-    def main(
+    def dequant_4bit(
         A: T.Tensor((M, K), dtype),
         B: T.Tensor((K // 2, N), "int8"),
         S: T.Tensor((1,), "float32"),
@@ -178,7 +177,7 @@ def _dequant_4bit_kernel(
                 ni = bx * block_N + j
                 if mi < M and ni < N:
                     C[mi, ni] = T.cast(Cl[i, j] + T.cast(Bias[ni], accum_dtype), dtype)
-    return main
+    return dequant_4bit
 
 
 # ---- 2-bit fused: 4×int2 packed per int8 ----
@@ -201,7 +200,7 @@ def _dequant_2bit_kernel(
     M, N, K = T.int32(), T.int32(), T.int32()
 
     @T.prim_func
-    def main(
+    def dequant_2bit(
         A: T.Tensor((M, K), dtype),
         B: T.Tensor((K // 4, N), "int8"),
         S: T.Tensor((1,), "float32"),
@@ -244,7 +243,7 @@ def _dequant_2bit_kernel(
                 ni = bx * block_N + j
                 if mi < M and ni < N:
                     C[mi, ni] = T.cast(Cl[i, j] + T.cast(Bias[ni], accum_dtype), dtype)
-    return main
+    return dequant_2bit
 
 
 # ---- 1-bit fused: 8×int1 packed per int8 ----
@@ -267,7 +266,7 @@ def _dequant_1bit_kernel(
     M, N, K = T.int32(), T.int32(), T.int32()
 
     @T.prim_func
-    def main(
+    def dequant_1bit(
         A: T.Tensor((M, K), dtype),
         B: T.Tensor((K // 8, N), "int8"),
         S: T.Tensor((1,), "float32"),
@@ -312,7 +311,7 @@ def _dequant_1bit_kernel(
                 ni = bx * block_N + j
                 if mi < M and ni < N:
                     C[mi, ni] = T.cast(Cl[i, j] + T.cast(Bias[ni], accum_dtype), dtype)
-    return main
+    return dequant_1bit
 
 
 # =========================================================================
@@ -378,14 +377,11 @@ class BitLinearKernel(Kernel):
                 dtype=self.dtype_str, accum_dtype="float32", **self.config)
 
     def forward(self, A, B_int, scale, bias):
-        # B_int is [K, N] (transposed, from pack_weights).  Dequantize and
-        # compute A @ B_deq = [M, K] @ [K, N] → [M, N].
+        # 8-bit CPU-dequant: weight is already fp16 after dequant.
+        # PyTorch matmul is faster than a separate TileLang GEMM launch
+        # and avoids cache conflicts from shared _gemm_kernel.
         w_deq = (B_int.float() * scale).to(A.dtype)
-        if self._can_use_tilelang():
-            self._compile()
-            out = self._compiled(A, w_deq)
-        else:
-            out = A @ w_deq
+        out = A @ w_deq
         if bias is not None:
             out = out + bias
         return out

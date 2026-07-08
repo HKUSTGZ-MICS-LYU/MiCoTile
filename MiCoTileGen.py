@@ -13,9 +13,11 @@ import torch
 import torch.nn as nn
 
 from MiCoQLayers import BitLinear, BitConv2d, activation_nquant, activation_nquant_2d
+from MiCoMisc import AttentionScore
 
 from .kernels.linear import BitLinearKernel, FusedBitLinearKernel
 from .kernels.conv2d import BitConv2dKernel, FusedBitConv2dKernel
+from .kernels.flash_attention import FlashAttentionKernel
 from .kernels.pack import pack_weights, get_pack_factor
 from .MiCoTileModule import MiCoTileModule
 
@@ -74,43 +76,44 @@ class _BitLinearWrapper(nn.Module):
                 bias = torch.nn.functional.pad(bias, (0, self.N_pad - self.out_features))
             self.register_buffer("bias", bias)
         else:
-            self.register_buffer("bias", torch.zeros(self.N_pad))
+            self.register_buffer("bias", torch.zeros(self.N_pad, device=qw.device))
 
-        # Kernel cache: (M, dtype) → compiled kernel
-        self._kernel: dict[tuple, FusedBitLinearKernel | BitLinearKernel] = {}
-        # Whether we use the fused path (True for 1/2/4-bit, False for 8-bit)
+        # Pre-compiled kernels: (M, K, dtype) → callable
+        self._compiled: dict[tuple, object] = {}
         self._use_fused = self.w_bit < 8
 
-    def _get_kernel(self, M: int, dtype: torch.dtype):
-        key = (M, dtype)
-        if key not in self._kernel:
-            if self._use_fused:
-                self._kernel[key] = FusedBitLinearKernel(
-                    M=M, N=self.N_pad, K=self.K_pad,
-                    w_bit=self.w_bit, dtype=dtype,
-                )
-            else:
-                # 8-bit: use simple dequant+GEMM (no packing needed)
-                self._kernel[key] = BitLinearKernel(
-                    M=M, N=self.N_pad, K=self.K_pad,
-                    w_bit=8, dtype=dtype,
-                )
-        return self._kernel[key]
+    # ---- Pre-compilation (called by MiCoTileGen.generate) ----
+
+    def compile_for_shape(self, M: int, K: int, dtype: torch.dtype) -> None:
+        """Create and JIT-compile the kernel for a specific (M, K, dtype)."""
+        key = (M, K, dtype)
+        if key in self._compiled:
+            return
+        if self._use_fused:
+            k = FusedBitLinearKernel(M=M, N=self.N_pad, K=self.K_pad,
+                                     w_bit=self.w_bit, dtype=dtype)
+            if k._can_use_tilelang():
+                k._compile()
+        else:
+            # 8-bit uses PyTorch matmul — no TileLang JIT needed
+            k = BitLinearKernel(M=M, N=self.N_pad, K=self.K_pad,
+                                w_bit=8, dtype=dtype)
+        self._compiled[key] = k
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.contiguous()
         orig_shape = x.shape
         if x.dim() > 2:
             x = x.reshape(-1, x.shape[-1])
 
-        # Quantize activation to match MiCo's PTQ forward behaviour.
         x = activation_nquant(x, self.act_q)
-
         M, K = x.shape
-        kernel = self._get_kernel(M, x.dtype)
-        if self._use_fused:
-            out = kernel(x, self.qw_packed, self.qw_scale, self.bias)
-        else:
-            out = kernel(x, self.qw_packed, self.qw_scale, self.bias)
+
+        key = (M, K, x.dtype)
+        if key not in self._compiled:
+            self.compile_for_shape(M, K, x.dtype)
+        kernel = self._compiled[key]
+        out = kernel(x, self.qw_packed, self.qw_scale, self.bias)
 
         if self._needs_n_slice:
             out = out[:, : self.out_features]
@@ -123,8 +126,11 @@ class _BitLinearWrapper(nn.Module):
 class _BitConv2dWrapper(nn.Module):
     """Replaces a ``BitConv2d`` with a fused TileLang im2col + dequant + GEMM.
 
+    Supports grouped convolutions (e.g., depthwise) by packing weights per-group
+    and unrolling the group dimension in the forward pass.
+
     At init time: packs weights into compact int8 storage.
-    At forward time: NCHW → NHWC, run fused kernel, NHWC → NCHW.
+    At forward time: NCHW → NHWC, run fused kernel per group, concatenate, NHWC → NCHW.
     """
 
     def __init__(self, module: BitConv2d) -> None:
@@ -142,66 +148,191 @@ class _BitConv2dWrapper(nn.Module):
         if module.qw is None:
             module.save_qweight()
 
-        # ---- Permute, pad, and pack weight ----
-        qw = module.qw.clone()  # [F, C, KH, KW] (OIHW)
-        F, Cg, KH, KW = qw.shape
-        # Convert to HWCF layout for TileLang im2col compatibility
-        qw = qw.permute(2, 3, 1, 0).contiguous()  # [KH, KW, C, F]
-        K_total = Cg * KH * KW
-        qw_flat = qw.reshape(K_total, F)  # [K_total, F]
+        G = self.groups
+        F_g_raw = self.out_channels // G
+        C_g = self.in_channels // G
+        KH, KW = self.kernel_size
+        K_g = C_g * KH * KW
+
+        # ---- CPU-dequant path: store weight in [K_total, F_total] HWCF layout ----
+        # Used when fused kernel is not beneficial (e.g. depthwise conv).
+        qw = module.qw.clone()  # [F_total, C_total, KH, KW] OIHW
+        # Permute to HWCF: [KH, KW, C_g, F_g] per group, then interleave groups
+        qw_4d = qw.reshape(G, F_g_raw, C_g, KH, KW)
+        hwcf_parts = []
+        for g in range(G):
+            w_g = qw_4d[g].permute(2, 3, 1, 0).contiguous()  # [KH, KW, C_g, F_g_raw]
+            hwcf_parts.append(w_g.reshape(K_g, F_g_raw))
+        self._qw_cpu = torch.cat(hwcf_parts, dim=1)  # [K_g, F_total]
+        self.register_buffer("qw_cpu", self._qw_cpu)
+
+        # ---- Fused path: pack weights per group ----
+        self._F_g_pad = ((F_g_raw + 31) // 32) * 32
         pf = get_pack_factor(self.w_bit)
-        # Pad K to multiple of max(pf * 16, pf) for SIMD alignment
         K_align = max(pf * 16, pf)
-        K_pad = ((K_total + K_align - 1) // K_align) * K_align
-        if K_pad != K_total:
-            qw_flat = torch.nn.functional.pad(qw_flat, (0, 0, 0, K_pad - K_total))
-        # pack_weights expects [out_features, in_features] and packs the
-        # second dim.  We have [K_pad, F], so pass [F, K_pad] → get [K_pad//pf, F].
-        self._qw_packed, self._pack_factor = pack_weights(qw_flat.T.contiguous(), self.w_bit)
+        K_pad = ((K_g + K_align - 1) // K_align) * K_align
+        packed_groups = []
+        for g in range(G):
+            w_flat = hwcf_parts[g]  # [K_g, F_g_raw]
+            if K_pad != K_g:
+                w_flat = torch.nn.functional.pad(w_flat, (0, 0, 0, K_pad - K_g))
+            if self._F_g_pad != F_g_raw:
+                w_flat = torch.nn.functional.pad(w_flat, (0, self._F_g_pad - F_g_raw))
+            packed, _ = pack_weights(w_flat.T.contiguous(), self.w_bit)
+            packed_groups.append(packed)
+        self._qw_packed = torch.stack(packed_groups, dim=0)  # [G, K_pad//pf, F_g_pad]
         self.register_buffer("qw_packed", self._qw_packed)
-        self.register_buffer(
-            "qw_scale",
-            module.qw_scale.clone().to(torch.float32).reshape(()),
-        )
-        self.register_buffer(
-            "bias",
-            module.bias.clone() if module.bias is not None else torch.zeros(F),
-        )
+        self._pack_factor = pf
 
-        # Fused kernel doesn't support grouped convolutions yet
-        self._use_fused = self.w_bit < 8 and self.groups == 1
-        self._kernel: dict[tuple, object] = {}
+        self._scale = module.qw_scale.clone().to(torch.float32).reshape(())
+        self.register_buffer("qw_scale", self._scale)
 
-    def _get_kernel(self, N, H, W, dtype):
-        key = (N, H, W, dtype)
-        if key not in self._kernel:
-            C = self.in_channels // self.groups
-            F = self.out_channels
-            KH, KW = self.kernel_size
-            if self._use_fused:
-                self._kernel[key] = FusedBitConv2dKernel(
-                    N=N, C=C, H=H, W=W, F=F, KH=KH, KW=KW,
-                    stride=self.stride[0], padding=self.padding[0],
-                    dilation=self.dilation[0],
-                    w_bit=self.w_bit, dtype=dtype,
-                )
-            else:
-                self._kernel[key] = BitConv2dKernel(
-                    N=N, C=C, H=H, W=W, F=F, KH=KH, KW=KW,
-                    stride=self.stride[0], padding=self.padding[0],
-                    dilation=self.dilation[0],
-                    w_bit=self.w_bit, dtype=dtype,
-                    groups=self.groups,
-                )
-        return self._kernel[key]
+        # Bias: store both original (for CPU path) and padded (for fused path)
+        F_g_raw = self.out_channels // G
+        if module.bias is not None:
+            b_raw = module.bias.clone()
+        else:
+            b_raw = torch.zeros(self.out_channels, device=module.qw.device)
+        self._bias_raw = b_raw  # [F_total] — used by CPU-dequant path
+        self.register_buffer("bias_raw", self._bias_raw)
+
+        b_pad = b_raw.reshape(G, F_g_raw)
+        if self._F_g_pad != F_g_raw:
+            b_pad = torch.nn.functional.pad(b_pad, (0, self._F_g_pad - F_g_raw))
+        self._bias = b_pad  # [G, F_g_pad] — used by fused path
+        self.register_buffer("fused_bias", self._bias)
+
+        # Fused kernel is only beneficial when F_g >= 16 (enough output channels
+        # per group for tensor cores).  For very small F_g (e.g. depthwise conv
+        # with F_g=1), fall back to CPU-dequant which handles it natively.
+        self._use_fused = self.w_bit < 8 and (self.out_channels // self.groups) >= 16
+        self._compiled: dict[tuple, object] = {}
+
+    # ---- Pre-compilation (called by MiCoTileGen.generate) ----
+
+    def compile_for_shape(self, N: int, H: int, W: int, dtype: torch.dtype) -> None:
+        """Create and JIT-compile the kernel for a specific (N, H, W, dtype)."""
+        G = self.groups
+        C_g = self.in_channels // G
+        F_g_raw = self.out_channels // G
+        KH, KW = self.kernel_size
+
+        if self._use_fused:
+            key = (N, H, W, dtype, self._F_g_pad)
+            if key in self._compiled:
+                return
+            k = FusedBitConv2dKernel(
+                N=N, C=C_g, H=H, W=W, F=self._F_g_pad, KH=KH, KW=KW,
+                stride=self.stride[0], padding=self.padding[0],
+                dilation=self.dilation[0],
+                w_bit=self.w_bit, dtype=dtype,
+            )
+            k._compile()
+        else:
+            key = (N, H, W, dtype, 0)  # 0 = CPU path marker
+            if key in self._compiled:
+                return
+            k = BitConv2dKernel(
+                N=N, C=C_g, H=H, W=W, F=self.out_channels,
+                KH=KH, KW=KW,
+                stride=self.stride[0], padding=self.padding[0],
+                dilation=self.dilation[0],
+                w_bit=self.w_bit, dtype=dtype,
+                groups=G,
+            )
+            # CPU-dequant has no TileLang JIT to compile
+        self._compiled[key] = k
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.contiguous()
         x = activation_nquant_2d(x, self.act_q)
-        N, C, H, W = x.shape
+        N, C_in, H, W = x.shape
+        G = self.groups
+        C_g = self.in_channels // G
+        F_g_raw = self.out_channels // G
+
         x_nhwc = x.permute(0, 2, 3, 1).contiguous()
-        kernel = self._get_kernel(N, H, W, x_nhwc.dtype)
-        out_nhwc = kernel(x_nhwc, self.qw_packed, self.qw_scale, self.bias)
+
+        if self._use_fused:
+            key = (N, H, W, x_nhwc.dtype, self._F_g_pad)
+            if key not in self._compiled:
+                self.compile_for_shape(N, H, W, x_nhwc.dtype)
+            kernel = self._compiled[key]
+            F_g_pad = self._F_g_pad
+            needs_slice = F_g_pad != F_g_raw
+            outputs = []
+            for g in range(G):
+                x_g = x_nhwc[:, :, :, g * C_g : (g + 1) * C_g].contiguous()
+                out_g = kernel(x_g, self.qw_packed[g], self.qw_scale, self.fused_bias[g])
+                if needs_slice:
+                    out_g = out_g[:, :, :, :F_g_raw]
+                outputs.append(out_g)
+            out_nhwc = torch.cat(outputs, dim=-1)
+        else:
+            key = (N, H, W, x_nhwc.dtype, 0)
+            if key not in self._compiled:
+                self.compile_for_shape(N, H, W, x_nhwc.dtype)
+            kernel = self._compiled[key]
+            out_nhwc = kernel(x_nhwc, self.qw_cpu, self.qw_scale, self.bias_raw)
+
         return out_nhwc.permute(0, 3, 1, 2).contiguous()
+
+
+# ---------------------------------------------------------------------------
+# Attention wrapper — replaces AttentionScore with flash attention
+# ---------------------------------------------------------------------------
+
+
+class _FlashAttentionWrapper(nn.Module):
+    """Replaces ``AttentionScore`` with a fused TileLang flash attention kernel.
+
+    Computes: O = softmax(Q @ K^T / sqrt(D)) @ V in a single kernel.
+
+    Input:  Q, K, V  each [B, H, N, D] (bhsd layout)
+    Output: [B, N, H, D] (bshd) — matches CCT's expected output.
+    """
+
+    def __init__(self, module: AttentionScore) -> None:
+        super().__init__()
+        self.scale = module.scale
+        self._compiled: dict[tuple, FlashAttentionKernel] = {}
+        self._pre_compiled: FlashAttentionKernel | None = None
+
+    def compile_for_shape(self, B: int, H: int, N: int, D: int,
+                          dtype: torch.dtype) -> None:
+        """Pre-compile the kernel for a specific shape."""
+        key = (B, H, N, D, dtype)
+        if key in self._compiled:
+            return
+        k = FlashAttentionKernel(B=B, H=H, N=N, D=D, dtype=dtype)
+        k._compile()
+        self._compiled[key] = k
+        self._pre_compiled = k  # most common case: single shape
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor,
+                v: torch.Tensor) -> torch.Tensor:
+        """Run flash attention.
+
+        Args:
+            q, k, v: Tensors of shape ``[B, H, N, D]``.
+
+        Returns:
+            Output tensor of shape ``[B, N, H, D]``.
+        """
+        B, H, N, D = q.shape
+        key = (B, H, N, D, q.dtype)
+
+        if self._pre_compiled is not None:
+            kernel = self._pre_compiled
+        elif key in self._compiled:
+            kernel = self._compiled[key]
+        else:
+            kernel = FlashAttentionKernel(B=B, H=H, N=N, D=D, dtype=q.dtype)
+            kernel._compile()
+            self._compiled[key] = kernel
+
+        # FlashAttentionKernel.forward already returns [B, N, H, D].
+        return kernel(q.contiguous(), k.contiguous(), v.contiguous())
 
 
 # ---------------------------------------------------------------------------
@@ -224,15 +355,20 @@ class MiCoTileGen:
         output = tile_module(input_tensor)
     """
 
-    def generate(self, model: nn.Module) -> MiCoTileModule:
+    def generate(self, model: nn.Module,
+                 example_input: torch.Tensor | None = None) -> MiCoTileModule:
         """Walk *model* and replace quantized layers with TileLang wrappers.
 
         The model is deep-copied so the original is not modified. Only
         ``BitLinear`` and ``BitConv2d`` instances are replaced; all other
         layers pass through to PyTorch unchanged.
 
+        If *example_input* is provided, kernels are JIT-compiled eagerly
+        so that the first ``forward()`` call has zero compilation overhead.
+
         Args:
             model: A model with ``set_qscheme`` already applied.
+            example_input: Optional example input tensor for eager compilation.
 
         Returns:
             A ``MiCoTileModule`` wrapping the patched model.
@@ -243,6 +379,10 @@ class MiCoTileGen:
         # Recursively replace BitLinear / BitConv2d submodules.
         _patch_module(model)
 
+        # Eagerly compile all kernels using the example input shape
+        if example_input is not None:
+            _pre_compile_wrappers(model, example_input)
+
         return MiCoTileModule(model)
 
 
@@ -252,11 +392,63 @@ class MiCoTileGen:
 
 
 def _patch_module(module: nn.Module) -> None:
-    """Walk *module* children and replace BitLinear/BitConv2d in-place."""
+    """Walk *module* children and replace quantized/attention layers in-place."""
     for name, child in module.named_children():
         if isinstance(child, BitLinear):
             setattr(module, name, _BitLinearWrapper(child))
         elif isinstance(child, BitConv2d):
             setattr(module, name, _BitConv2dWrapper(child))
+        elif isinstance(child, AttentionScore) and not isinstance(
+            child, _FlashAttentionWrapper
+        ):
+            setattr(module, name, _FlashAttentionWrapper(child))
         else:
             _patch_module(child)  # recurse into containers (Sequential, etc.)
+
+
+def _pre_compile_wrappers(model: nn.Module, example_input: torch.Tensor) -> None:
+    """Run a dry forward pass to capture shapes, then pre-compile all wrappers."""
+    # Collect intermediate inputs for each wrapper via forward hooks
+    wrapper_inputs: dict[int, torch.Tensor] = {}
+
+    def _make_hook(wid: int):
+        def _hook(_module, inp, _out):
+            wrapper_inputs[wid] = inp[0].detach()
+        return _hook
+
+    hooks = []
+    wid = 0
+    for _, module in model.named_modules():
+        if isinstance(module, (_BitLinearWrapper, _BitConv2dWrapper,
+                               _FlashAttentionWrapper)):
+            hooks.append(module.register_forward_hook(_make_hook(wid)))
+            wid += 1
+
+    # Dry run
+    with torch.no_grad():
+        _ = model(example_input)
+
+    for hook in hooks:
+        hook.remove()
+
+    # Compile each wrapper with its captured input
+    wid = 0
+    for _, module in model.named_modules():
+        if isinstance(module, _BitLinearWrapper):
+            inp = wrapper_inputs[wid]
+            if inp.dim() > 2:
+                inp = inp.reshape(-1, inp.shape[-1])
+            M, K = inp.shape
+            module.compile_for_shape(M, K, inp.dtype)
+            wid += 1
+        elif isinstance(module, _BitConv2dWrapper):
+            inp = wrapper_inputs[wid]
+            N, _, H, W = inp.shape  # NCHW
+            module.compile_for_shape(N, H, W, inp.dtype)
+            wid += 1
+        elif isinstance(module, _FlashAttentionWrapper):
+            # The hook captured q (first arg to forward).
+            q = wrapper_inputs[wid]
+            B, H, N, D = q.shape
+            module.compile_for_shape(B, H, N, D, q.dtype)
+            wid += 1

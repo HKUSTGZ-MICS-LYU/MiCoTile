@@ -57,7 +57,7 @@ def _conv2d_8bit_kernel(
     K_total = _padded_K_total(C, KH, KW, 1)  # pf=1 for 8-bit
 
     @T.prim_func
-    def main(
+    def conv2d_8bit(
         A: T.Tensor((N, H, W, C), dtype),
         B: T.Tensor((K_total, F), "int8"),
         S: T.Tensor((1,), "float32"),
@@ -92,7 +92,7 @@ def _conv2d_8bit_kernel(
                     oh = rem // OW
                     ow = rem % OW
                     C_out[n, oh, ow, nj] = val
-    return main
+    return conv2d_8bit
 
 
 # ---- 4-bit fused ----
@@ -115,7 +115,7 @@ def _conv2d_4bit_kernel(
     K_half = K_total // 2
 
     @T.prim_func
-    def main(
+    def conv2d_4bit(
         A: T.Tensor((N, H, W, C), dtype),
         B: T.Tensor((K_half, F), "int8"),
         S: T.Tensor((1,), "float32"),
@@ -155,7 +155,7 @@ def _conv2d_4bit_kernel(
                     oh = rem // OW
                     ow = rem % OW
                     C_out[n, oh, ow, nj] = val
-    return main
+    return conv2d_4bit
 
 
 # ---- 2-bit fused ----
@@ -178,7 +178,7 @@ def _conv2d_2bit_kernel(
     K_quarter = K_total // 4
 
     @T.prim_func
-    def main(
+    def conv2d_2bit(
         A: T.Tensor((N, H, W, C), dtype),
         B: T.Tensor((K_quarter, F), "int8"),
         S: T.Tensor((1,), "float32"),
@@ -218,7 +218,7 @@ def _conv2d_2bit_kernel(
                     oh = rem // OW
                     ow = rem % OW
                     C_out[n, oh, ow, nj] = val
-    return main
+    return conv2d_2bit
 
 
 # ---- 1-bit fused ----
@@ -241,7 +241,7 @@ def _conv2d_1bit_kernel(
     K_eighth = K_total // 8
 
     @T.prim_func
-    def main(
+    def conv2d_1bit(
         A: T.Tensor((N, H, W, C), dtype),
         B: T.Tensor((K_eighth, F), "int8"),
         S: T.Tensor((1,), "float32"),
@@ -287,7 +287,7 @@ def _conv2d_1bit_kernel(
                     oh = rem // OW
                     ow = rem % OW
                     C_out[n, oh, ow, nj] = val
-    return main
+    return conv2d_1bit
 
 
 # =========================================================================
@@ -323,6 +323,9 @@ class BitConv2dKernel(Kernel):
         self.dtype = dtype
         self.groups = groups
         self.config = config or {}
+
+    def _compile(self) -> None:
+        """No-op: BitConv2dKernel uses PyTorch conv2d directly."""
 
     def forward(self, A, B_int, scale, bias):
         """A: [N, H, W, C] (NHWC), B_int: [K_padded, F] (HWCF-flat), scale: [1], bias: [F]."""
@@ -382,13 +385,12 @@ class FusedBitConv2dKernel(Kernel):
             b = {"block_M": 64, "block_N": 64, "block_K": 32, "num_stages": 2, "threads": 256}
         else:
             b = {"block_M": 64, "block_N": 64, "block_K": 32, "num_stages": 1, "threads": 256}
-        # Constrain spatial tile to problem dimensions
+        # Constrain spatial tile to problem dimensions.
+        # N.B.: block_N must NOT be clamped for 4/2-bit kernels — they
+        # require alignment to pack-aware multiples (≥32 for warp tiles).
         OH, OW = _conv_output_size(self.H, self.W, self.KH, self.stride, self.padding, self.dilation)
         M_total = self.N * OH * OW
         b["block_M"] = min(b["block_M"], M_total)
-        # Note: block_N cannot be freely constrained for 4/2-bit kernels
-        # because they require alignment to pack-aware multiples.
-        # Full fix in Phase 3C.
         return b
 
     def _compile(self):

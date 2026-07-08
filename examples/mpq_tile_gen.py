@@ -103,7 +103,7 @@ def main(argv: list[str] | None = None) -> None:
     print("Generating TileLang module...")
     t0 = time.perf_counter()
     gen = MiCoTileGen()
-    tile_module = gen.generate(model)
+    tile_module = gen.generate(model, example_input=example_input)
     tile_module.to(device)
     gen_time = time.perf_counter() - t0
     print(f"Generated in {gen_time:.2f}s")
