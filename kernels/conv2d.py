@@ -237,6 +237,7 @@ def _conv2d_1bit_kernel(
     """
     OH, OW = _conv_output_size(H, W, KH, stride, padding, dilation)
     M_total = N * OH * OW
+    K_orig = C * KH * KW
     K_total = _padded_K_total(C, KH, KW, 8)  # pf=1 for 8-bit
     K_eighth = K_total // 8
 
@@ -258,7 +259,6 @@ def _conv2d_1bit_kernel(
             T.clear(C_local)
             sc = T.cast(S[0], dtype)
             nsc = T.cast(-S[0], dtype)
-            zero = T.cast(0, "int8")
 
             eighth_K_tile = block_K // 8
             for k_iter in T.Pipelined(T.ceildiv(K_eighth, eighth_K_tile), num_stages=num_stages):
@@ -267,14 +267,49 @@ def _conv2d_1bit_kernel(
                           bx * block_N : bx * block_N + block_N], B_packed)
                 for ki, fj in T.Parallel(eighth_K_tile, block_N):
                     p = B_packed[ki, fj]
-                    B_fp[8 * ki, fj] = T.if_then_else((p & 1) != zero, sc, nsc)
-                    B_fp[8 * ki + 1, fj] = T.if_then_else((p & 2) != zero, sc, nsc)
-                    B_fp[8 * ki + 2, fj] = T.if_then_else((p & 4) != zero, sc, nsc)
-                    B_fp[8 * ki + 3, fj] = T.if_then_else((p & 8) != zero, sc, nsc)
-                    B_fp[8 * ki + 4, fj] = T.if_then_else((p & 16) != zero, sc, nsc)
-                    B_fp[8 * ki + 5, fj] = T.if_then_else((p & 32) != zero, sc, nsc)
-                    B_fp[8 * ki + 6, fj] = T.if_then_else((p & 64) != zero, sc, nsc)
-                    B_fp[8 * ki + 7, fj] = T.if_then_else((p & 128) != zero, sc, nsc)
+                    p16 = T.cast(p, "int16")
+                    zero16 = T.cast(0, "int16")
+                    k_base = k_iter * block_K + 8 * ki
+                    B_fp[8 * ki, fj] = T.if_then_else(
+                        k_base < K_orig,
+                        T.if_then_else((p16 & 1) != zero16, sc, nsc),
+                        T.cast(0, dtype),
+                    )
+                    B_fp[8 * ki + 1, fj] = T.if_then_else(
+                        k_base + 1 < K_orig,
+                        T.if_then_else((p16 & 2) != zero16, sc, nsc),
+                        T.cast(0, dtype),
+                    )
+                    B_fp[8 * ki + 2, fj] = T.if_then_else(
+                        k_base + 2 < K_orig,
+                        T.if_then_else((p16 & 4) != zero16, sc, nsc),
+                        T.cast(0, dtype),
+                    )
+                    B_fp[8 * ki + 3, fj] = T.if_then_else(
+                        k_base + 3 < K_orig,
+                        T.if_then_else((p16 & 8) != zero16, sc, nsc),
+                        T.cast(0, dtype),
+                    )
+                    B_fp[8 * ki + 4, fj] = T.if_then_else(
+                        k_base + 4 < K_orig,
+                        T.if_then_else((p16 & 16) != zero16, sc, nsc),
+                        T.cast(0, dtype),
+                    )
+                    B_fp[8 * ki + 5, fj] = T.if_then_else(
+                        k_base + 5 < K_orig,
+                        T.if_then_else((p16 & 32) != zero16, sc, nsc),
+                        T.cast(0, dtype),
+                    )
+                    B_fp[8 * ki + 6, fj] = T.if_then_else(
+                        k_base + 6 < K_orig,
+                        T.if_then_else((p16 & 64) != zero16, sc, nsc),
+                        T.cast(0, dtype),
+                    )
+                    B_fp[8 * ki + 7, fj] = T.if_then_else(
+                        k_base + 7 < K_orig,
+                        T.if_then_else((p16 & 128) != zero16, sc, nsc),
+                        T.cast(0, dtype),
+                    )
                 T.gemm(A_col, B_fp, C_local)
 
             for i, j in T.Parallel(block_M, block_N):

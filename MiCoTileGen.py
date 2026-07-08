@@ -50,6 +50,7 @@ class _BitLinearWrapper(nn.Module):
         # Ensure quantized weights exist
         if module.qw is None:
             module.save_qweight()
+        self._needs_raw_weight = self.w_bit == 1 and torch.any(module.qw == 0).item()
 
         # ---- Pad dimensions for alignment ----
         self.N_pad = ((self.out_features + 7) // 8) * 8
@@ -71,7 +72,7 @@ class _BitLinearWrapper(nn.Module):
             )
         # For INT8 GEMM (w_bit >= 8): store as [N, K] raw int8 (no transpose).
         # For fused (w_bit < 8): pack to [K//pf, N] via pack_weights.
-        if self.w_bit >= 8:
+        if self.w_bit >= 8 or self._needs_raw_weight:
             self._qw_packed = qw.round().to(torch.int8)  # [N, K]
             self._pack_factor = 1
         else:
@@ -90,7 +91,7 @@ class _BitLinearWrapper(nn.Module):
 
         # Pre-compiled kernels: (M, K, dtype) → callable
         self._compiled: dict[tuple, object] = {}
-        self._use_fused = self.w_bit < 8
+        self._use_fused = self.w_bit < 8 and not self._needs_raw_weight
 
     # ---- Pre-compilation (called by MiCoTileGen.generate) ----
 
@@ -173,6 +174,7 @@ class _BitConv2dWrapper(nn.Module):
 
         if module.qw is None:
             module.save_qweight()
+        self._needs_raw_weight = self.w_bit == 1 and torch.any(module.qw == 0).item()
 
         G = self.groups
         F_g_raw = self.out_channels // G
@@ -231,7 +233,11 @@ class _BitConv2dWrapper(nn.Module):
         # Fused kernel is only beneficial when F_g >= 16 (enough output channels
         # per group for tensor cores).  For very small F_g (e.g. depthwise conv
         # with F_g=1), fall back to CPU-dequant which handles it natively.
-        self._use_fused = self.w_bit < 8 and (self.out_channels // self.groups) >= 16
+        self._use_fused = (
+            self.w_bit < 8
+            and (self.out_channels // self.groups) >= 16
+            and not self._needs_raw_weight
+        )
         self._compiled: dict[tuple, object] = {}
 
     # ---- Pre-compilation (called by MiCoTileGen.generate) ----

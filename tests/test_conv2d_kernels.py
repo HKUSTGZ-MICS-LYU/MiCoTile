@@ -1,21 +1,29 @@
-"""Regression tests for MiCoTile fused conv2d kernels.
+"""Regression tests for MiCoTile conv2d kernels and wrappers.
 
-Tests:
-- 8-bit, 4-bit, 2-bit fused conv2d vs PyTorch reference
-- NCHW ↔ NHWC permutation correctness
-- Packing + unpack roundtrip
-- End-to-end: fused conv + PyTorch fallback paths
+The primary reference is MiCo's own ``BitConv2d`` PTQ forward path.  Lower
+level kernel/layout checks are kept as smoke tests so packing regressions fail
+close to their source.
 """
 
 import pytest
 import torch
 import sys
+import copy
 
 sys.path.insert(0, ".")
 
-from MiCoQLayers import weight_quant
+from MiCoQLayers import BitConv2d, weight_quant
+from MiCoTile.MiCoTileGen import _BitConv2dWrapper
 from MiCoTile.kernels.conv2d import BitConv2dKernel, FusedBitConv2dKernel
 from MiCoTile.kernels.pack import pack_weights, get_pack_factor
+
+
+def _tol(w_bit):
+    if w_bit <= 2:
+        return 0.2, 0.5
+    if w_bit == 4:
+        return 0.1, 0.2
+    return 0.05, 0.1
 
 
 def _ref_conv2d(x_nhwc, w_hwcf, scale, bias, stride, padding, dilation):
@@ -31,6 +39,46 @@ def _ref_conv2d(x_nhwc, w_hwcf, scale, bias, stride, padding, dilation):
 def _make_conv_params():
     """Return a set of conv parameters for testing."""
     return dict(N=4, C=3, H=32, W=32, F=16, KH=3, KW=3, stride=1, padding=1, dilation=1)
+
+
+def _make_bitconv(in_channels, out_channels, kernel_size=3, stride=1, padding=1,
+                  groups=1, w_bit=4, act_q=8, bias=True):
+    torch.manual_seed(0)
+    if isinstance(kernel_size, int):
+        kernel_size = (kernel_size, kernel_size)
+    if isinstance(stride, int):
+        stride = (stride, stride)
+    if isinstance(padding, int):
+        padding = (padding, padding)
+    layer = BitConv2d(
+        in_channels,
+        out_channels,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        groups=groups,
+        bias=bias,
+        qtype=w_bit,
+        act_q=act_q,
+    )
+    layer = layer.to(dtype=torch.float16)
+    with torch.no_grad():
+        layer.weight.normal_(mean=0.0, std=0.25)
+        if layer.bias is not None:
+            layer.bias.normal_(mean=0.0, std=0.1)
+    layer.save_qweight()
+    layer.qforward = True
+    layer.eval()
+    return layer
+
+
+def _assert_wrapper_matches_mico(layer, x, *, rtol, atol):
+    ref_layer = copy.deepcopy(layer).to(x.device).eval()
+    wrapper = _BitConv2dWrapper(copy.deepcopy(layer)).to(x.device).eval()
+    ref = ref_layer(x)
+    out = wrapper(x)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
 
 
 # ---------------------------------------------------------------------------
@@ -103,43 +151,59 @@ def test_fused_conv_vs_pytorch(w_bit):
     k = FusedBitConv2dKernel(**p, w_bit=w_bit, dtype=dtype)
     out = k(x, qw_packed, s, bias)
 
-    if w_bit <= 2:
-        rtol, atol = 0.2, 0.5
-    elif w_bit == 4:
-        rtol, atol = 0.1, 0.2
-    else:
-        rtol, atol = 0.05, 0.1
+    rtol, atol = _tol(w_bit)
     torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_fused_conv_nchw_roundtrip():
-    """NHWC → NCHW → NHWC preserves spatial layout."""
-    p = _make_conv_params()
+@pytest.mark.parametrize("w_bit", [1, 2, 4, 8])
+@pytest.mark.parametrize("act_q", [2, 8])
+def test_bitconv2d_wrapper_matches_mico_ptq(w_bit, act_q):
+    """MiCoTile BitConv2d wrapper matches MiCo's qforward output."""
     dtype = torch.float16
     device = torch.device("cuda")
+    layer = _make_bitconv(8, 32, kernel_size=3, stride=1, padding=1,
+                          w_bit=w_bit, act_q=act_q)
+    x = torch.randn(2, 8, 16, 16, device=device, dtype=dtype)
+    rtol, atol = _tol(w_bit)
+    _assert_wrapper_matches_mico(layer, x, rtol=rtol, atol=atol)
 
-    w = torch.randn(p["F"], p["C"], p["KH"], p["KW"])
-    qw, scale = weight_quant(w, 8)
-    qw_hwcf = qw.permute(2, 3, 1, 0).contiguous()
-    qw_flat = qw_hwcf.reshape(p["C"] * p["KH"] * p["KW"], p["F"])
-    K_pad = ((qw_flat.shape[0] + 15) // 16) * 16
-    if K_pad != qw_flat.shape[0]:
-        qw_flat = torch.nn.functional.pad(qw_flat, (0, 0, 0, K_pad - qw_flat.shape[0]))
-    qw_packed, _ = pack_weights(qw_flat.T.contiguous(), 8)
 
-    x_nchw = torch.randn(p["N"], p["C"], p["H"], p["W"], device=device, dtype=dtype)
-    x_nhwc = x_nchw.permute(0, 2, 3, 1).contiguous()
-    qw_packed = qw_packed.to(device)
-    s = torch.tensor([scale], device=device, dtype=torch.float32)
-    bias = torch.randn(p["F"], device=device, dtype=dtype)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_bitconv2d_wrapper_matches_mico_stride_padding():
+    """Non-default stride/padding follows MiCo Conv2d PTQ semantics."""
+    dtype = torch.float16
+    device = torch.device("cuda")
+    layer = _make_bitconv(8, 32, kernel_size=3, stride=2, padding=0,
+                          w_bit=4, act_q=8)
+    x = torch.randn(2, 8, 17, 17, device=device, dtype=dtype)
+    _assert_wrapper_matches_mico(layer, x, rtol=0.1, atol=0.2)
 
-    out_nhwc = FusedBitConv2dKernel(**p, w_bit=8, dtype=dtype)(
-        x_nhwc, qw_packed, s, bias,
-    )
-    out_nchw = out_nhwc.permute(0, 3, 1, 2).contiguous()
 
-    assert out_nchw.shape == (p["N"], p["F"], 32, 32)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("w_bit", [2, 4])
+def test_grouped_bitconv2d_wrapper_matches_mico_ptq(w_bit):
+    """Grouped conv uses per-group packing and concatenates in MiCo order."""
+    dtype = torch.float16
+    device = torch.device("cuda")
+    layer = _make_bitconv(8, 32, kernel_size=3, stride=1, padding=1,
+                          groups=2, w_bit=w_bit, act_q=8)
+    x = torch.randn(2, 8, 16, 16, device=device, dtype=dtype)
+    rtol, atol = _tol(w_bit)
+    _assert_wrapper_matches_mico(layer, x, rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("w_bit", [1, 4, 8])
+def test_depthwise_bitconv2d_wrapper_matches_mico_ptq(w_bit):
+    """Depthwise conv takes the CPU-dequant fallback and preserves groups."""
+    dtype = torch.float16
+    device = torch.device("cuda")
+    layer = _make_bitconv(8, 8, kernel_size=3, stride=1, padding=1,
+                          groups=8, w_bit=w_bit, act_q=8)
+    x = torch.randn(2, 8, 16, 16, device=device, dtype=dtype)
+    rtol, atol = _tol(w_bit)
+    _assert_wrapper_matches_mico(layer, x, rtol=rtol, atol=atol)
 
 
 # ---------------------------------------------------------------------------
@@ -147,9 +211,9 @@ def test_fused_conv_nchw_roundtrip():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("w_bit", [8, 4, 2])
+@pytest.mark.parametrize("w_bit", [8, 4, 2, 1])
 def test_conv_packing_roundtrip(w_bit):
-    """Pack → unpack preserves weight values."""
+    """Pack layout has the expected transposed shape and compact dtype."""
     w = torch.randn(16, 3, 3, 3)
     qw, scale = weight_quant(w, w_bit)
     qw_hwcf = qw.permute(2, 3, 1, 0).contiguous()
@@ -171,6 +235,7 @@ def test_conv_packing_roundtrip(w_bit):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.benchmark
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 @pytest.mark.parametrize("w_bit", [8, 4])
 def test_benchmark_fused_conv(w_bit):

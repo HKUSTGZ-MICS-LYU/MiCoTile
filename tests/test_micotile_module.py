@@ -1,0 +1,85 @@
+"""End-to-end MiCoTile module regression tests."""
+
+import sys
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+sys.path.insert(0, ".")
+
+from MiCoQLayers import BitConv2d, BitLinear
+from MiCoTile import MiCoTileGen
+from MiCoTile.MiCoTileGen import _BitConv2dWrapper, _BitLinearWrapper
+
+
+class TinyQuantModel(nn.Module):
+    """Small MiCo-style model with quantized conv and linear layers."""
+
+    def __init__(self, *, w_bit=4, act_q=8):
+        super().__init__()
+        self.conv = BitConv2d(
+            8,
+            32,
+            kernel_size=(3, 3),
+            stride=(1, 1),
+            padding=(1, 1),
+            qtype=w_bit,
+            act_q=act_q,
+        )
+        self.fc = BitLinear(
+            32 * 8 * 8,
+            96,
+            qtype=w_bit,
+            act_q=act_q,
+        )
+
+    def forward(self, x):
+        x = F.relu(self.conv(x))
+        x = F.avg_pool2d(x, kernel_size=2)
+        x = torch.flatten(x, 1)
+        return self.fc(x)
+
+
+def _prepare_model(w_bit=4, act_q=8):
+    torch.manual_seed(0)
+    model = TinyQuantModel(w_bit=w_bit, act_q=act_q)
+    model = model.to(dtype=torch.float16)
+    with torch.no_grad():
+        for module in model.modules():
+            if isinstance(module, (BitConv2d, BitLinear)):
+                module.weight.normal_(mean=0.0, std=0.2)
+                if module.bias is not None:
+                    module.bias.normal_(mean=0.0, std=0.1)
+                module.save_qweight()
+                module.qforward = True
+    model.eval()
+    return model
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_micotile_generated_module_matches_mico_ptq():
+    """MiCoTileGen output matches the original MiCo model PTQ output."""
+    device = torch.device("cuda")
+    dtype = torch.float16
+    model = _prepare_model(w_bit=4, act_q=8).to(device)
+    x = torch.randn(2, 8, 16, 16, device=device, dtype=dtype)
+
+    ref = model(x)
+    tile_model = MiCoTileGen().generate(model, example_input=x)
+    out = tile_model(x)
+
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, ref, rtol=0.1, atol=0.2)
+
+
+def test_micotile_generate_deepcopies_and_replaces_supported_layers():
+    """Generation leaves the source model intact and patches the copy."""
+    model = _prepare_model(w_bit=4, act_q=8)
+    tile_model = MiCoTileGen().generate(model)
+
+    assert isinstance(model.conv, BitConv2d)
+    assert isinstance(model.fc, BitLinear)
+    assert isinstance(tile_model._model.conv, _BitConv2dWrapper)
+    assert isinstance(tile_model._model.fc, _BitLinearWrapper)

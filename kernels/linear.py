@@ -384,15 +384,16 @@ def _dequant_1bit_kernel(
                 # Unpack 1-bit: each bit → +scale or -scale
                 for ki, nj in T.Parallel(k_eighth_per_tile, block_N):
                     p = Bp[ki, nj]
-                    zero = T.cast(0, "int8")
-                    Bf[8 * ki, nj]     = T.if_then_else((p & 1) != zero, sc, nsc)
-                    Bf[8 * ki + 1, nj] = T.if_then_else((p & 2) != zero, sc, nsc)
-                    Bf[8 * ki + 2, nj] = T.if_then_else((p & 4) != zero, sc, nsc)
-                    Bf[8 * ki + 3, nj] = T.if_then_else((p & 8) != zero, sc, nsc)
-                    Bf[8 * ki + 4, nj] = T.if_then_else((p & 16) != zero, sc, nsc)
-                    Bf[8 * ki + 5, nj] = T.if_then_else((p & 32) != zero, sc, nsc)
-                    Bf[8 * ki + 6, nj] = T.if_then_else((p & 64) != zero, sc, nsc)
-                    Bf[8 * ki + 7, nj] = T.if_then_else((p & 128) != zero, sc, nsc)
+                    p16 = T.cast(p, "int16")
+                    zero = T.cast(0, "int16")
+                    Bf[8 * ki, nj]     = T.if_then_else((p16 & 1) != zero, sc, nsc)
+                    Bf[8 * ki + 1, nj] = T.if_then_else((p16 & 2) != zero, sc, nsc)
+                    Bf[8 * ki + 2, nj] = T.if_then_else((p16 & 4) != zero, sc, nsc)
+                    Bf[8 * ki + 3, nj] = T.if_then_else((p16 & 8) != zero, sc, nsc)
+                    Bf[8 * ki + 4, nj] = T.if_then_else((p16 & 16) != zero, sc, nsc)
+                    Bf[8 * ki + 5, nj] = T.if_then_else((p16 & 32) != zero, sc, nsc)
+                    Bf[8 * ki + 6, nj] = T.if_then_else((p16 & 64) != zero, sc, nsc)
+                    Bf[8 * ki + 7, nj] = T.if_then_else((p16 & 128) != zero, sc, nsc)
 
                 T.gemm(As, Bf, Cl)
 
