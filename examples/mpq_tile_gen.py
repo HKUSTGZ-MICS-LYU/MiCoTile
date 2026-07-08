@@ -22,6 +22,7 @@ import torch
 sys.path.insert(0, ".")
 
 from MiCoTile import MiCoTileGen
+from MiCoTile.benchmarking import write_report_csv, write_report_json
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -47,6 +48,22 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--benchmark", action="store_true",
         help="Run benchmark after generation.",
+    )
+    parser.add_argument(
+        "--report-json", type=str, default=None,
+        help="Write a machine-readable benchmark report to this JSON path.",
+    )
+    parser.add_argument(
+        "--report-csv", type=str, default=None,
+        help="Write per-layer/per-operator benchmark rows to this CSV path.",
+    )
+    parser.add_argument(
+        "--warmup", type=int, default=50,
+        help="Benchmark warmup iterations (default: 50).",
+    )
+    parser.add_argument(
+        "--rep", type=int, default=200,
+        help="Benchmark measurement iterations (default: 200).",
     )
     parser.add_argument(
         "--check", action="store_true",
@@ -147,23 +164,23 @@ def main(argv: list[str] | None = None) -> None:
     # ------------------------------------------------------------------
     # 5. Benchmark
     # ------------------------------------------------------------------
-    if args.benchmark:
+    if args.benchmark or args.report_json or args.report_csv:
         print("Benchmarking...")
 
         # Warmup + TileLang benchmark
-        stats = tile_module.benchmark(example_input, warmup=50, rep=200)
+        stats = tile_module.benchmark(example_input, warmup=args.warmup, rep=args.rep)
         print(f"  TileLang: {stats['latency_ms']:.3f} ms ± {stats['std_ms']:.3f}")
 
         # PyTorch native benchmark
         model.to(device)
-        for _ in range(50):
+        for _ in range(args.warmup):
             _ = model(example_input)
 
         if device.type == "cuda":
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
             torch_times = []
-            for _ in range(200):
+            for _ in range(args.rep):
                 start.record()
                 _ = model(example_input)
                 end.record()
@@ -172,9 +189,9 @@ def main(argv: list[str] | None = None) -> None:
             torch_ms = float(torch.tensor(torch_times).mean())
         else:
             t0 = time.perf_counter()
-            for _ in range(200):
+            for _ in range(args.rep):
                 _ = model(example_input)
-            torch_ms = (time.perf_counter() - t0) / 200 * 1000
+            torch_ms = (time.perf_counter() - t0) / args.rep * 1000
 
         print(f"  PyTorch:  {torch_ms:.3f} ms")
         speedup = torch_ms / stats["latency_ms"]
@@ -182,9 +199,43 @@ def main(argv: list[str] | None = None) -> None:
 
         # Per-layer breakdown
         print("\nPer-layer latency (top-10 by latency):")
-        layer_stats = tile_module.benchmark_layers(example_input, warmup=25, rep=100)
+        layer_stats = tile_module.benchmark_layers(
+            example_input,
+            warmup=max(1, args.warmup // 2),
+            rep=max(1, args.rep // 2),
+        )
         for entry in layer_stats[:10]:
             print(f"  {entry['name']:40s} {entry['type']:25s} {entry['latency_ms']:.4f} ms")
+
+        operator_summary = tile_module.operator_summary(example_input)
+        fallback_count = sum(
+            1 for op in operator_summary
+            if not ((op.get("decision") or {}).get("uses_tilelang"))
+        )
+        print(f"\nOperator paths: {len(operator_summary) - fallback_count} TileLang, "
+              f"{fallback_count} fallback")
+        for entry in operator_summary[:10]:
+            decision = entry.get("decision") or {}
+            print(f"  {entry['name']:40s} {decision.get('selected_path', 'unknown')}")
+
+        if args.report_json or args.report_csv:
+            report = tile_module.benchmark_report(
+                example_input,
+                reference_model=model,
+                warmup=args.warmup,
+                rep=args.rep,
+                layer_warmup=max(1, args.warmup // 2),
+                layer_rep=max(1, args.rep // 2),
+            )
+            report["model"] = args.model
+            report["qscheme"] = {"weight_q": args.weight_q, "act_q": args.act_q}
+            report["generation_time_s"] = gen_time
+            if args.report_json:
+                write_report_json(report, args.report_json)
+                print(f"  Wrote JSON report: {args.report_json}")
+            if args.report_csv:
+                write_report_csv(report, args.report_csv)
+                print(f"  Wrote CSV report:  {args.report_csv}")
 
     # ------------------------------------------------------------------
     # 6. Full test-set accuracy

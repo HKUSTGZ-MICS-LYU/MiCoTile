@@ -19,10 +19,15 @@ from .kernels.linear import (
     BitLinearKernel, FusedBitLinearKernel, Int8BitLinearKernel,
     activation_to_int8,
 )
-from .kernels.conv2d import BitConv2dKernel, FusedBitConv2dKernel
+from .kernels.conv2d import FusedBitConv2dKernel
 from .kernels.flash_attention import FlashAttentionKernel
 from .kernels.pack import pack_weights, get_pack_factor
 from .MiCoTileModule import MiCoTileModule
+from .selector import (
+    attention_kernel_decision,
+    conv2d_kernel_decision,
+    linear_kernel_decision,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -41,6 +46,7 @@ class _BitLinearWrapper(nn.Module):
 
     def __init__(self, module: BitLinear, use_int8_gemm: bool = True) -> None:
         super().__init__()
+        self.fallback_module = copy.deepcopy(module).eval()
         self.in_features = module.in_features
         self.out_features = module.out_features
         self.w_bit = int(module.qtype)
@@ -72,8 +78,10 @@ class _BitLinearWrapper(nn.Module):
             )
         # For INT8 GEMM (w_bit >= 8): store as [N, K] raw int8 (no transpose).
         # For fused (w_bit < 8): pack to [K//pf, N] via pack_weights.
+        self._qw_raw = qw.round().to(torch.int8)  # [N, K], used by exact PTQ fallback
+        self.register_buffer("qw_raw", self._qw_raw)
         if self.w_bit >= 8 or self._needs_raw_weight:
-            self._qw_packed = qw.round().to(torch.int8)  # [N, K]
+            self._qw_packed = self._qw_raw
             self._pack_factor = 1
         else:
             self._qw_packed, self._pack_factor = pack_weights(qw, self.w_bit)
@@ -91,56 +99,81 @@ class _BitLinearWrapper(nn.Module):
 
         # Pre-compiled kernels: (M, K, dtype) → callable
         self._compiled: dict[tuple, object] = {}
+        self._decisions: dict[tuple, object] = {}
         self._use_fused = self.w_bit < 8 and not self._needs_raw_weight
 
     # ---- Pre-compilation (called by MiCoTileGen.generate) ----
 
-    def compile_for_shape(self, M: int, K: int, dtype: torch.dtype) -> None:
+    def compile_for_shape(
+        self,
+        M: int,
+        K: int,
+        dtype: torch.dtype,
+        device_type: str = "cuda",
+    ) -> None:
         """Create and JIT-compile the kernel for a specific (M, K, dtype)."""
-        key = (M, K, dtype)
+        key = (M, K, dtype, device_type)
         if key in self._compiled:
             return
-        if self._use_fused:
+        decision = linear_kernel_decision(
+            M=M,
+            N=self.N_pad,
+            K=self.K_pad,
+            w_bit=self.w_bit,
+            act_q=self.act_q,
+            use_int8_gemm=self._use_int8_gemm,
+            needs_raw_weight=self._needs_raw_weight,
+            device_type=device_type,
+        )
+        if decision.selected_path == "packed_lowbit_tilelang":
             k = FusedBitLinearKernel(M=M, N=self.N_pad, K=self.K_pad,
                                      w_bit=self.w_bit, dtype=dtype)
             if k._can_use_tilelang():
                 k._compile()
-        elif self._use_int8_gemm:
-            k = Int8BitLinearKernel(M=M, N=self.N_pad, K=self.K_pad,
+        elif decision.selected_path == "int8_tensorcore_tilelang":
+            k = Int8BitLinearKernel(M=M, N=self.N_pad, K=K,
                                     dtype=dtype)
             if k._can_use_tilelang():
                 k._compile()
-        else:
-            k = BitLinearKernel(M=M, N=self.N_pad, K=self.K_pad,
+        elif decision.uses_tilelang:
+            k = BitLinearKernel(M=M, N=self.N_pad, K=K,
                                 w_bit=8, dtype=dtype)
             if k._can_use_tilelang():
                 k._compile()
+        else:
+            k = None
         self._compiled[key] = k
+        self._decisions[key] = decision
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_x = x
         x = x.contiguous()
         orig_shape = x.shape
         if x.dim() > 2:
             x = x.reshape(-1, x.shape[-1])
 
         M, K = x.shape
-        key = (M, K, x.dtype)
+        key = (M, K, x.dtype, x.device.type)
         if key not in self._compiled:
-            self.compile_for_shape(M, K, x.dtype)
+            self.compile_for_shape(M, K, x.dtype, x.device.type)
         kernel = self._compiled[key]
+        decision = self._decisions[key]
 
-        if self._use_int8_gemm and self.w_bit >= 8:
+        if not decision.uses_tilelang:
+            return self.fallback_module(orig_x)
+
+        if decision.selected_path == "int8_tensorcore_tilelang":
             # INT8 Tensor Core path: quantize activation → int8 GEMM → dequant
             x_int8, act_scale = activation_to_int8(x, self.act_q)
-            out_int32 = kernel(x_int8, self.qw_packed)      # [M, N] int32
+            out_int32 = kernel(x_int8, self.qw_raw[:, :K])  # [M, N] int32
             out = (out_int32.float() * act_scale * self.qw_scale).to(x.dtype)
             out = out + self.bias
-        elif self._use_fused:
+        elif decision.selected_path == "packed_lowbit_tilelang":
             x = activation_nquant(x, self.act_q)
             out = kernel(x, self.qw_packed, self.qw_scale, self.bias)
         else:
             x = activation_nquant(x, self.act_q)
-            out = kernel(x, self.qw_packed, self.qw_scale, self.bias)
+            out = kernel(x, self.qw_raw[:, :K], self.qw_scale, self.bias)
 
         if self._needs_n_slice:
             out = out[:, : self.out_features]
@@ -148,6 +181,23 @@ class _BitLinearWrapper(nn.Module):
         if len(orig_shape) > 2:
             out = out.reshape(*orig_shape[:-1], self.out_features)
         return out
+
+    def describe(self) -> dict:
+        decision = next(iter(self._decisions.values()), None)
+        return {
+            "type": type(self).__name__,
+            "op_type": "linear",
+            "in_features": self.in_features,
+            "out_features": self.out_features,
+            "w_bit": self.w_bit,
+            "act_q": self.act_q,
+            "uses_int8_gemm": self._use_int8_gemm,
+            "needs_raw_weight": self._needs_raw_weight,
+            "compiled_shapes": [
+                [k[0], k[1], str(k[2]), k[3]] for k in self._compiled
+            ],
+            "decision": decision.to_dict() if decision is not None else None,
+        }
 
 
 class _BitConv2dWrapper(nn.Module):
@@ -162,6 +212,7 @@ class _BitConv2dWrapper(nn.Module):
 
     def __init__(self, module: BitConv2d) -> None:
         super().__init__()
+        self.fallback_module = copy.deepcopy(module).eval()
         self.in_channels = module.in_channels
         self.out_channels = module.out_channels
         self.kernel_size = module.kernel_size
@@ -185,6 +236,7 @@ class _BitConv2dWrapper(nn.Module):
         # ---- CPU-dequant path: store weight in [K_total, F_total] HWCF layout ----
         # Used when fused kernel is not beneficial (e.g. depthwise conv).
         qw = module.qw.clone()  # [F_total, C_total, KH, KW] OIHW
+        self.register_buffer("qw_oihw", qw.round().to(torch.int8))
         # Permute to HWCF: [KH, KW, C_g, F_g] per group, then interleave groups
         qw_4d = qw.reshape(G, F_g_raw, C_g, KH, KW)
         hwcf_parts = []
@@ -233,24 +285,43 @@ class _BitConv2dWrapper(nn.Module):
         # Fused kernel is only beneficial when F_g >= 16 (enough output channels
         # per group for tensor cores).  For very small F_g (e.g. depthwise conv
         # with F_g=1), fall back to CPU-dequant which handles it natively.
-        self._use_fused = (
-            self.w_bit < 8
-            and (self.out_channels // self.groups) >= 16
-            and not self._needs_raw_weight
-        )
+        self._use_fused = False
         self._compiled: dict[tuple, object] = {}
+        self._decisions: dict[tuple, object] = {}
 
     # ---- Pre-compilation (called by MiCoTileGen.generate) ----
 
-    def compile_for_shape(self, N: int, H: int, W: int, dtype: torch.dtype) -> None:
+    def compile_for_shape(
+        self,
+        N: int,
+        H: int,
+        W: int,
+        dtype: torch.dtype,
+        device_type: str = "cuda",
+    ) -> None:
         """Create and JIT-compile the kernel for a specific (N, H, W, dtype)."""
         G = self.groups
         C_g = self.in_channels // G
         F_g_raw = self.out_channels // G
         KH, KW = self.kernel_size
 
-        if self._use_fused:
-            key = (N, H, W, dtype, self._F_g_pad)
+        decision = conv2d_kernel_decision(
+            N=N,
+            C=C_g,
+            H=H,
+            W=W,
+            F=F_g_raw,
+            KH=KH,
+            KW=KW,
+            groups=G,
+            w_bit=self.w_bit,
+            act_q=self.act_q,
+            needs_raw_weight=self._needs_raw_weight,
+            device_type=device_type,
+        )
+
+        if decision.uses_tilelang:
+            key = (N, H, W, dtype, device_type, self._F_g_pad)
             if key in self._compiled:
                 return
             k = FusedBitConv2dKernel(
@@ -261,34 +332,42 @@ class _BitConv2dWrapper(nn.Module):
             )
             k._compile()
         else:
-            key = (N, H, W, dtype, 0)  # 0 = CPU path marker
+            key = (N, H, W, dtype, device_type, 0)  # 0 = fallback path marker
             if key in self._compiled:
                 return
-            k = BitConv2dKernel(
-                N=N, C=C_g, H=H, W=W, F=self.out_channels,
-                KH=KH, KW=KW,
-                stride=self.stride[0], padding=self.padding[0],
-                dilation=self.dilation[0],
-                w_bit=self.w_bit, dtype=dtype,
-                groups=G,
-            )
-            # CPU-dequant has no TileLang JIT to compile
+            k = None
         self._compiled[key] = k
+        self._decisions[key] = decision
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_x = x
         x = x.contiguous()
-        x = activation_nquant_2d(x, self.act_q)
         N, C_in, H, W = x.shape
         G = self.groups
         C_g = self.in_channels // G
         F_g_raw = self.out_channels // G
 
-        x_nhwc = x.permute(0, 2, 3, 1).contiguous()
+        probe_decision = conv2d_kernel_decision(
+            N=N,
+            C=C_g,
+            H=H,
+            W=W,
+            F=F_g_raw,
+            KH=self.kernel_size[0],
+            KW=self.kernel_size[1],
+            groups=G,
+            w_bit=self.w_bit,
+            act_q=self.act_q,
+            needs_raw_weight=self._needs_raw_weight,
+            device_type=x.device.type,
+        )
 
-        if self._use_fused:
-            key = (N, H, W, x_nhwc.dtype, self._F_g_pad)
+        if probe_decision.uses_tilelang:
+            x = activation_nquant_2d(x, self.act_q)
+            x_nhwc = x.permute(0, 2, 3, 1).contiguous()
+            key = (N, H, W, x_nhwc.dtype, x_nhwc.device.type, self._F_g_pad)
             if key not in self._compiled:
-                self.compile_for_shape(N, H, W, x_nhwc.dtype)
+                self.compile_for_shape(N, H, W, x_nhwc.dtype, x_nhwc.device.type)
             kernel = self._compiled[key]
             F_g_pad = self._F_g_pad
             needs_slice = F_g_pad != F_g_raw
@@ -301,13 +380,33 @@ class _BitConv2dWrapper(nn.Module):
                 outputs.append(out_g)
             out_nhwc = torch.cat(outputs, dim=-1)
         else:
-            key = (N, H, W, x_nhwc.dtype, 0)
+            key = (N, H, W, x.dtype, x.device.type, 0)
             if key not in self._compiled:
-                self.compile_for_shape(N, H, W, x_nhwc.dtype)
-            kernel = self._compiled[key]
-            out_nhwc = kernel(x_nhwc, self.qw_cpu, self.qw_scale, self.bias_raw)
+                self.compile_for_shape(N, H, W, x.dtype, x.device.type)
+            return self.fallback_module(orig_x)
 
         return out_nhwc.permute(0, 3, 1, 2).contiguous()
+
+    def describe(self) -> dict:
+        decision = next(iter(self._decisions.values()), None)
+        return {
+            "type": type(self).__name__,
+            "op_type": "conv2d",
+            "in_channels": self.in_channels,
+            "out_channels": self.out_channels,
+            "kernel_size": tuple(self.kernel_size),
+            "stride": tuple(self.stride),
+            "padding": tuple(self.padding),
+            "dilation": tuple(self.dilation),
+            "groups": self.groups,
+            "w_bit": self.w_bit,
+            "act_q": self.act_q,
+            "needs_raw_weight": self._needs_raw_weight,
+            "compiled_shapes": [
+                [k[0], k[1], k[2], str(k[3]), k[4], k[5]] for k in self._compiled
+            ],
+            "decision": decision.to_dict() if decision is not None else None,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +439,7 @@ class _FlashAttentionWrapper(nn.Module):
         k._compile()
         self._compiled[key] = k
         self._pre_compiled = k
+        self._decision = attention_kernel_decision(B=B, H=H, N=N, D=D)
 
     def forward(self, q: torch.Tensor, k: torch.Tensor,
                 v: torch.Tensor) -> torch.Tensor:
@@ -363,6 +463,7 @@ class _FlashAttentionWrapper(nn.Module):
             kernel = FlashAttentionKernel(B=B, H=H, N=N, D=D, dtype=q.dtype)
             kernel._compile()
             self._compiled[key] = kernel
+            self._decision = attention_kernel_decision(B=B, H=H, N=N, D=D)
 
         # Kernel expects fp16; CCT model uses fp32 by default.
         # Convert to fp16 for kernel, then cast output back to match input.
@@ -370,6 +471,17 @@ class _FlashAttentionWrapper(nn.Module):
         q_f16, k_f16, v_f16 = q.half(), k.half(), v.half()
         out = kernel(q_f16, k_f16, v_f16)  # [B, N, H, D] fp16
         return out.to(in_dtype)
+
+    def describe(self) -> dict:
+        decision = getattr(self, "_decision", None)
+        return {
+            "type": type(self).__name__,
+            "op_type": "attention",
+            "compiled_shapes": [
+                [k[0], k[1], k[2], str(k[3])] for k in self._compiled
+            ],
+            "decision": decision.to_dict() if decision is not None else None,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -394,7 +506,8 @@ class MiCoTileGen:
 
     def generate(self, model: nn.Module,
                  example_input: torch.Tensor | None = None,
-                 use_int8_gemm: bool = True) -> MiCoTileModule:
+                 use_int8_gemm: bool = True,
+                 elide_fallback_wrappers: bool = True) -> MiCoTileModule:
         """Walk *model* and replace quantized layers with TileLang wrappers.
 
         The model is deep-copied so the original is not modified. Only
@@ -409,6 +522,10 @@ class MiCoTileGen:
             example_input: Optional example input tensor for eager compilation.
             use_int8_gemm: Use INT8 Tensor Core GEMM for 8-bit Linear
                 (True) or fall back to dequant-in-SMEM fp16 GEMM (False).
+            elide_fallback_wrappers: If an eager shape-specific selector
+                decision says a wrapper would only use the original MiCo path,
+                replace it with that original module and keep the decision in
+                the benchmark report.
 
         Returns:
             A ``MiCoTileModule`` wrapping the patched model.
@@ -420,10 +537,13 @@ class MiCoTileGen:
         _patch_module(model, use_int8_gemm=use_int8_gemm)
 
         # Eagerly compile all kernels using the example input shape
+        disabled_operators: list[dict] = []
         if example_input is not None:
             _pre_compile_wrappers(model, example_input)
+            if elide_fallback_wrappers:
+                disabled_operators = _elide_fallback_wrappers(model)
 
-        return MiCoTileModule(model)
+        return MiCoTileModule(model, disabled_operators=disabled_operators)
 
 
 # ---------------------------------------------------------------------------
@@ -480,12 +600,12 @@ def _pre_compile_wrappers(model: nn.Module, example_input: torch.Tensor) -> None
             if inp.dim() > 2:
                 inp = inp.reshape(-1, inp.shape[-1])
             M, K = inp.shape
-            module.compile_for_shape(M, K, inp.dtype)
+            module.compile_for_shape(M, K, inp.dtype, inp.device.type)
             wid += 1
         elif isinstance(module, _BitConv2dWrapper):
             inp = wrapper_inputs[wid]
             N, _, H, W = inp.shape  # NCHW
-            module.compile_for_shape(N, H, W, inp.dtype)
+            module.compile_for_shape(N, H, W, inp.dtype, inp.device.type)
             wid += 1
         elif isinstance(module, _FlashAttentionWrapper):
             # The hook captured q (first arg to forward).
@@ -493,3 +613,24 @@ def _pre_compile_wrappers(model: nn.Module, example_input: torch.Tensor) -> None
             B, H, N, D = q.shape
             module.compile_for_shape(B, H, N, D, q.dtype)
             wid += 1
+
+
+def _elide_fallback_wrappers(model: nn.Module, prefix: str = "") -> list[dict]:
+    """Replace wrappers that selected only fallback paths with original modules."""
+    disabled: list[dict] = []
+    wrapper_types = (_BitLinearWrapper, _BitConv2dWrapper)
+
+    for name, child in list(model.named_children()):
+        full_name = f"{prefix}.{name}" if prefix else name
+        if isinstance(child, wrapper_types):
+            decisions = list(getattr(child, "_decisions", {}).values())
+            if decisions and all(not d.uses_tilelang for d in decisions):
+                row = child.describe()
+                row["name"] = full_name
+                row["elided"] = True
+                disabled.append(row)
+                setattr(model, name, child.fallback_module)
+                continue
+        disabled.extend(_elide_fallback_wrappers(child, full_name))
+
+    return disabled

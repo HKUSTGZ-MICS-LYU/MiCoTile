@@ -106,6 +106,22 @@ def test_bitlinear_8bit_dequant_fallback_matches_mico_ptq():
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_bitlinear_lowbit_fallback_slices_padded_k_dimension():
+    """Small-M low-bit fallback uses raw qweight with the real input K."""
+    dtype = torch.float16
+    device = torch.device("cuda")
+    layer = _make_bitlinear(400, 64, w_bit=4, act_q=8)
+    x = torch.randn(32, 400, device=device, dtype=dtype)
+    _assert_wrapper_matches_mico(
+        layer,
+        x,
+        use_int8_gemm=False,
+        rtol=0.1,
+        atol=0.2,
+    )
+
+
 @pytest.mark.parametrize("qbit", [1, 2, 4, 8])
 def test_activation_to_int8_quantizes_expected_shape(qbit):
     """The INT8 activation helper keeps one dequant scale per last-dim row."""

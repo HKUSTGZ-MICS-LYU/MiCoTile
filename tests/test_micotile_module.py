@@ -83,3 +83,33 @@ def test_micotile_generate_deepcopies_and_replaces_supported_layers():
     assert isinstance(model.fc, BitLinear)
     assert isinstance(tile_model._model.conv, _BitConv2dWrapper)
     assert isinstance(tile_model._model.fc, _BitLinearWrapper)
+
+
+def test_micotile_operator_summary_reports_fallback_reasons_on_cpu():
+    """The benchmark/report path exposes stable selector metadata."""
+    model = _prepare_model(w_bit=4, act_q=8).to(dtype=torch.float32)
+    for module in model.modules():
+        if isinstance(module, (BitConv2d, BitLinear)):
+            module.save_qweight()
+    x = torch.randn(1, 8, 16, 16, dtype=torch.float32)
+    tile_model = MiCoTileGen().generate(model, example_input=x)
+
+    summary = tile_model.operator_summary(x)
+    assert len(summary) == 2
+    for row in summary:
+        decision = row["decision"]
+        assert decision["uses_tilelang"] is False
+        assert "selected_path" in decision
+        assert "reason" in decision
+
+    report = tile_model.benchmark_report(
+        x,
+        warmup=1,
+        rep=1,
+        layer_warmup=1,
+        layer_rep=1,
+    )
+    assert report["summary"]["total_wrappers"] == 2
+    assert report["summary"]["fallback_wrappers"] == 2
+    assert "tilelang" in report
+    assert "operators" in report
