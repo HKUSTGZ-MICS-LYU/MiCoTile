@@ -33,6 +33,7 @@ def linear_kernel_decision(
     act_q: int,
     use_int8_gemm: bool,
     needs_raw_weight: bool,
+    fuse_activation_quant: bool = False,
     device_type: str = "cuda",
 ) -> KernelDecision:
     shape = {
@@ -64,6 +65,21 @@ def linear_kernel_decision(
         )
 
     if w_bit >= 8:
+        if (
+            fuse_activation_quant
+            and use_int8_gemm
+            and act_q >= 8
+            and M >= 64
+            and N >= 16
+            and K >= 64
+        ):
+            return KernelDecision(
+                "linear",
+                "int8_fused_activation_tilelang",
+                True,
+                "8-bit linear fuses activation quantization into the TileLang INT8 GEMM kernel",
+                shape,
+            )
         if use_int8_gemm and M >= 16 and N >= 16 and K >= 32:
             return KernelDecision(
                 "linear",

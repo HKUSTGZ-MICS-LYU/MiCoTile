@@ -78,6 +78,18 @@ def main(argv: list[str] | None = None) -> None:
         help="Use INT8 Tensor Core GEMM for 8-bit linear layers (default: on).",
     )
     parser.add_argument(
+        "--activation-cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Reuse INT8 activation quantization for repeated live tensors (default: on).",
+    )
+    parser.add_argument(
+        "--fuse-activation-quant",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Fuse q8 activation quantization into TileLang INT8 Linear kernels (experimental).",
+    )
+    parser.add_argument(
         "--device", type=str, default="cuda",
         help="Device to run on (default: cuda).",
     )
@@ -128,9 +140,13 @@ def main(argv: list[str] | None = None) -> None:
     print("Generating TileLang module...")
     t0 = time.perf_counter()
     print(f"INT8 Tensor Core GEMM: {'ON' if args.int8_gemm else 'OFF'}")
+    print(f"Activation quant cache: {'ON' if args.activation_cache else 'OFF'}")
+    print(f"Fused activation quant: {'ON' if args.fuse_activation_quant else 'OFF'}")
     gen = MiCoTileGen()
     tile_module = gen.generate(model, example_input=example_input,
-                               use_int8_gemm=args.int8_gemm)
+                               use_int8_gemm=args.int8_gemm,
+                               use_activation_cache=args.activation_cache,
+                               fuse_activation_quant=args.fuse_activation_quant)
     tile_module.to(device)
     gen_time = time.perf_counter() - t0
     print(f"Generated in {gen_time:.2f}s")
@@ -229,6 +245,11 @@ def main(argv: list[str] | None = None) -> None:
             )
             report["model"] = args.model
             report["qscheme"] = {"weight_q": args.weight_q, "act_q": args.act_q}
+            report["options"] = {
+                "int8_gemm": args.int8_gemm,
+                "activation_cache": args.activation_cache,
+                "fuse_activation_quant": args.fuse_activation_quant,
+            }
             report["generation_time_s"] = gen_time
             if args.report_json:
                 write_report_json(report, args.report_json)

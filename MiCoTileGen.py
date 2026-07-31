@@ -17,7 +17,7 @@ from MiCoMisc import AttentionScore
 
 from .kernels.linear import (
     BitLinearKernel, FusedBitLinearKernel, Int8BitLinearKernel,
-    activation_to_int8,
+    FusedActivationInt8BitLinearKernel, activation_to_int8_cached,
 )
 from .kernels.conv2d import FusedBitConv2dKernel
 from .kernels.flash_attention import FlashAttentionKernel
@@ -44,7 +44,13 @@ class _BitLinearWrapper(nn.Module):
     Falls back to PyTorch for shapes too small for tensor cores.
     """
 
-    def __init__(self, module: BitLinear, use_int8_gemm: bool = True) -> None:
+    def __init__(
+        self,
+        module: BitLinear,
+        use_int8_gemm: bool = True,
+        use_activation_cache: bool = True,
+        fuse_activation_quant: bool = False,
+    ) -> None:
         super().__init__()
         self.fallback_module = copy.deepcopy(module).eval()
         self.in_features = module.in_features
@@ -52,6 +58,8 @@ class _BitLinearWrapper(nn.Module):
         self.w_bit = int(module.qtype)
         self.act_q = int(module.act_q)
         self._use_int8_gemm = use_int8_gemm and self.w_bit >= 8
+        self._use_activation_cache = use_activation_cache
+        self._fuse_activation_quant = fuse_activation_quant
 
         # Ensure quantized weights exist
         if module.qw is None:
@@ -123,6 +131,7 @@ class _BitLinearWrapper(nn.Module):
             act_q=self.act_q,
             use_int8_gemm=self._use_int8_gemm,
             needs_raw_weight=self._needs_raw_weight,
+            fuse_activation_quant=self._fuse_activation_quant,
             device_type=device_type,
         )
         if decision.selected_path == "packed_lowbit_tilelang":
@@ -133,6 +142,12 @@ class _BitLinearWrapper(nn.Module):
         elif decision.selected_path == "int8_tensorcore_tilelang":
             k = Int8BitLinearKernel(M=M, N=self.N_pad, K=K,
                                     dtype=dtype)
+            if k._can_use_tilelang():
+                k._compile()
+        elif decision.selected_path == "int8_fused_activation_tilelang":
+            k = FusedActivationInt8BitLinearKernel(
+                M=M, N=self.N_pad, K=K, dtype=dtype,
+            )
             if k._can_use_tilelang():
                 k._compile()
         elif decision.uses_tilelang:
@@ -149,6 +164,7 @@ class _BitLinearWrapper(nn.Module):
         orig_x = x
         x = x.contiguous()
         orig_shape = x.shape
+        x_for_cache = x
         if x.dim() > 2:
             x = x.reshape(-1, x.shape[-1])
 
@@ -164,10 +180,19 @@ class _BitLinearWrapper(nn.Module):
 
         if decision.selected_path == "int8_tensorcore_tilelang":
             # INT8 Tensor Core path: quantize activation → int8 GEMM → dequant
-            x_int8, act_scale = activation_to_int8(x, self.act_q)
+            x_int8, act_scale = activation_to_int8_cached(
+                x_for_cache,
+                self.act_q,
+                enabled=self._use_activation_cache,
+            )
+            if x_int8.dim() > 2:
+                x_int8 = x_int8.reshape(-1, x_int8.shape[-1])
+                act_scale = act_scale.reshape(-1, 1)
             out_int32 = kernel(x_int8, self.qw_raw[:, :K])  # [M, N] int32
             out = (out_int32.float() * act_scale * self.qw_scale).to(x.dtype)
             out = out + self.bias
+        elif decision.selected_path == "int8_fused_activation_tilelang":
+            out = kernel(x, self.qw_raw[:, :K], self.qw_scale, self.bias)
         elif decision.selected_path == "packed_lowbit_tilelang":
             x = activation_nquant(x, self.act_q)
             out = kernel(x, self.qw_packed, self.qw_scale, self.bias)
@@ -192,6 +217,8 @@ class _BitLinearWrapper(nn.Module):
             "w_bit": self.w_bit,
             "act_q": self.act_q,
             "uses_int8_gemm": self._use_int8_gemm,
+            "uses_activation_cache": self._use_activation_cache,
+            "fuses_activation_quant": self._fuse_activation_quant,
             "needs_raw_weight": self._needs_raw_weight,
             "compiled_shapes": [
                 [k[0], k[1], str(k[2]), k[3]] for k in self._compiled
@@ -507,6 +534,8 @@ class MiCoTileGen:
     def generate(self, model: nn.Module,
                  example_input: torch.Tensor | None = None,
                  use_int8_gemm: bool = True,
+                 use_activation_cache: bool = True,
+                 fuse_activation_quant: bool = False,
                  elide_fallback_wrappers: bool = True) -> MiCoTileModule:
         """Walk *model* and replace quantized layers with TileLang wrappers.
 
@@ -522,6 +551,11 @@ class MiCoTileGen:
             example_input: Optional example input tensor for eager compilation.
             use_int8_gemm: Use INT8 Tensor Core GEMM for 8-bit Linear
                 (True) or fall back to dequant-in-SMEM fp16 GEMM (False).
+            use_activation_cache: Reuse activation int8 quantization for
+                repeated projections on the same live tensor, such as CCT q/k/v.
+            fuse_activation_quant: Fuse q8 activation quantization into the
+                TileLang INT8 linear kernel. Experimental; only affects
+                w_bit=8/act_q>=8 Linear paths selected for INT8 Tensor Cores.
             elide_fallback_wrappers: If an eager shape-specific selector
                 decision says a wrapper would only use the original MiCo path,
                 replace it with that original module and keep the decision in
@@ -534,7 +568,12 @@ class MiCoTileGen:
         model.eval()
 
         # Recursively replace BitLinear / BitConv2d submodules.
-        _patch_module(model, use_int8_gemm=use_int8_gemm)
+        _patch_module(
+            model,
+            use_int8_gemm=use_int8_gemm,
+            use_activation_cache=use_activation_cache,
+            fuse_activation_quant=fuse_activation_quant,
+        )
 
         # Eagerly compile all kernels using the example input shape
         disabled_operators: list[dict] = []
@@ -551,12 +590,25 @@ class MiCoTileGen:
 # ---------------------------------------------------------------------------
 
 
-def _patch_module(module: nn.Module, use_int8_gemm: bool = True) -> None:
+def _patch_module(
+    module: nn.Module,
+    use_int8_gemm: bool = True,
+    use_activation_cache: bool = True,
+    fuse_activation_quant: bool = False,
+) -> None:
     """Walk *module* children and replace quantized/attention layers in-place."""
     for name, child in module.named_children():
         if isinstance(child, BitLinear):
-            setattr(module, name, _BitLinearWrapper(child,
-                                                     use_int8_gemm=use_int8_gemm))
+            setattr(
+                module,
+                name,
+                _BitLinearWrapper(
+                    child,
+                    use_int8_gemm=use_int8_gemm,
+                    use_activation_cache=use_activation_cache,
+                    fuse_activation_quant=fuse_activation_quant,
+                ),
+            )
         elif isinstance(child, BitConv2d):
             setattr(module, name, _BitConv2dWrapper(child))
         elif isinstance(child, AttentionScore) and not isinstance(
@@ -564,7 +616,12 @@ def _patch_module(module: nn.Module, use_int8_gemm: bool = True) -> None:
         ):
             setattr(module, name, _FlashAttentionWrapper(child))
         else:
-            _patch_module(child, use_int8_gemm=use_int8_gemm)
+            _patch_module(
+                child,
+                use_int8_gemm=use_int8_gemm,
+                use_activation_cache=use_activation_cache,
+                fuse_activation_quant=fuse_activation_quant,
+            )
 
 
 def _pre_compile_wrappers(model: nn.Module, example_input: torch.Tensor) -> None:

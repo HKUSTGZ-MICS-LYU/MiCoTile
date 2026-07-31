@@ -34,6 +34,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--warmup", type=int, default=25)
     parser.add_argument("--rep", type=int, default=100)
     parser.add_argument("--int8-gemm", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--activation-cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Reuse INT8 activation quantization for repeated live tensors.",
+    )
+    parser.add_argument(
+        "--fuse-activation-quant",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Fuse q8 activation quantization into TileLang INT8 Linear kernels.",
+    )
     args = parser.parse_args(argv)
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -50,6 +62,8 @@ def main(argv: list[str] | None = None) -> None:
             model,
             example_input=example_input,
             use_int8_gemm=args.int8_gemm,
+            use_activation_cache=args.activation_cache,
+            fuse_activation_quant=args.fuse_activation_quant,
         )
         tile_module.to(device)
         generation_time_s = time.perf_counter() - t0
@@ -64,6 +78,11 @@ def main(argv: list[str] | None = None) -> None:
         )
         report["model"] = model_name
         report["qscheme"] = {"weight_q": args.weight_q, "act_q": args.act_q}
+        report["options"] = {
+            "int8_gemm": args.int8_gemm,
+            "activation_cache": args.activation_cache,
+            "fuse_activation_quant": args.fuse_activation_quant,
+        }
         report["generation_time_s"] = generation_time_s
         reports.append(report)
 
@@ -79,6 +98,11 @@ def main(argv: list[str] | None = None) -> None:
         "device": str(device),
         "weight_q": args.weight_q,
         "act_q": args.act_q,
+        "options": {
+            "int8_gemm": args.int8_gemm,
+            "activation_cache": args.activation_cache,
+            "fuse_activation_quant": args.fuse_activation_quant,
+        },
         "reports": reports,
     }
     write_report_json(output, args.output)

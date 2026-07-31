@@ -10,6 +10,7 @@ sys.path.insert(0, ".")
 
 from MiCoMisc import AttentionScore
 from MiCoTile.MiCoTileGen import _FlashAttentionWrapper
+from MiCoTile.MiCoTileModule import MiCoTileModule
 from MiCoTile.kernels.flash_attention import FlashAttentionKernel
 
 
@@ -72,3 +73,31 @@ def test_flash_attention_kernel_matches_attention_score_half():
     assert torch.isfinite(out).all()
     torch.testing.assert_close(out, ref, rtol=0.05, atol=0.1)
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_benchmark_layers_handles_flash_attention_multi_input():
+    """Per-layer benchmarking records and replays q/k/v inputs."""
+    batch, heads, seq_len, dim = 1, 1, 64, 32
+    device = torch.device("cuda")
+
+    class TinyAttentionModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = _FlashAttentionWrapper(AttentionScore(scale=math.sqrt(dim)))
+
+        def forward(self, q, k, v):
+            return self.attn(q, k, v)
+
+    q, k, v = _make_qkv(
+        batch,
+        heads,
+        seq_len,
+        dim,
+        dtype=torch.float32,
+        device=device,
+    )
+    module = MiCoTileModule(TinyAttentionModule().to(device).eval())
+    stats = module.benchmark_layers((q, k, v), warmup=1, rep=1)
+    assert len(stats) == 1
+    assert stats[0]["type"] == "_FlashAttentionWrapper"
+    assert stats[0]["latency_ms"] >= 0.0

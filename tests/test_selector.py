@@ -37,6 +37,22 @@ def test_linear_selector_keeps_exact_zero_1bit_raw_path():
     assert "exact zeros" in decision.reason
 
 
+def test_linear_selector_can_choose_fused_activation_int8_path():
+    decision = linear_kernel_decision(
+        M=128,
+        N=256,
+        K=256,
+        w_bit=8,
+        act_q=8,
+        use_int8_gemm=True,
+        needs_raw_weight=False,
+        fuse_activation_quant=True,
+        device_type="cuda",
+    )
+    assert decision.uses_tilelang is True
+    assert decision.selected_path == "int8_fused_activation_tilelang"
+
+
 def test_conv_selector_disables_grouped_fused_launch_loop():
     decision = conv2d_kernel_decision(
         N=4,

@@ -10,6 +10,7 @@ All kernels fall back to PyTorch matmul for shapes too small for tensor cores.
 """
 
 import functools
+import weakref
 import torch
 import tilelang
 import tilelang.language as T
@@ -17,7 +18,16 @@ import tilelang.language as T
 from .kernel_base import Kernel, get_sm_version
 from .pack import get_pack_factor
 
-__all__ = ["BitLinearKernel", "FusedBitLinearKernel", "Int8BitLinearKernel"]
+__all__ = [
+    "BitLinearKernel",
+    "FusedBitLinearKernel",
+    "Int8BitLinearKernel",
+    "FusedActivationInt8BitLinearKernel",
+    "activation_to_int8",
+    "activation_to_int8_cached",
+    "clear_activation_int8_cache",
+    "get_activation_int8_cache_stats",
+]
 
 
 # =========================================================================
@@ -52,6 +62,77 @@ def activation_to_int8(x: torch.Tensor, qbit: int = 8):
         scale = bound / x_absmax.clamp_(min=1e-5)
         x_int = (x * scale).round().clamp_(-bound - 1, bound).to(torch.int8)
         inv_scale = x_absmax / bound
+    return x_int, inv_scale
+
+
+_ACTIVATION_INT8_CACHE: dict[tuple, tuple[weakref.ReferenceType, torch.Tensor, torch.Tensor]] = {}
+_ACTIVATION_INT8_CACHE_ORDER: list[tuple] = []
+_ACTIVATION_INT8_CACHE_MAX_ENTRIES = 64
+_ACTIVATION_INT8_CACHE_STATS = {"hits": 0, "misses": 0}
+
+
+def _activation_cache_key(x: torch.Tensor, qbit: int) -> tuple:
+    return (
+        id(x),
+        x.data_ptr(),
+        tuple(x.shape),
+        tuple(x.stride()),
+        str(x.dtype),
+        str(x.device),
+        int(qbit),
+        int(getattr(x, "_version", 0)),
+    )
+
+
+def clear_activation_int8_cache(reset_stats: bool = False) -> None:
+    """Clear cached activation quantization results."""
+    _ACTIVATION_INT8_CACHE.clear()
+    _ACTIVATION_INT8_CACHE_ORDER.clear()
+    if reset_stats:
+        _ACTIVATION_INT8_CACHE_STATS["hits"] = 0
+        _ACTIVATION_INT8_CACHE_STATS["misses"] = 0
+
+
+def get_activation_int8_cache_stats() -> dict[str, int]:
+    """Return cache hit/miss counters for diagnostics and tests."""
+    return dict(_ACTIVATION_INT8_CACHE_STATS)
+
+
+def activation_to_int8_cached(
+    x: torch.Tensor,
+    qbit: int = 8,
+    *,
+    enabled: bool = True,
+):
+    """Quantize activation to int8 and reuse results for identical live tensors.
+
+    CCT attention calls q/k/v projections on the same LayerNorm output tensor.
+    Reusing this result removes two redundant activation quantization passes
+    without changing MiCo PTQ semantics.
+    """
+    if not enabled:
+        return activation_to_int8(x, qbit)
+
+    key = _activation_cache_key(x, qbit)
+    entry = _ACTIVATION_INT8_CACHE.get(key)
+    if entry is not None:
+        ref, x_int, inv_scale = entry
+        if ref() is x:
+            _ACTIVATION_INT8_CACHE_STATS["hits"] += 1
+            return x_int, inv_scale
+        _ACTIVATION_INT8_CACHE.pop(key, None)
+
+    _ACTIVATION_INT8_CACHE_STATS["misses"] += 1
+    x_int, inv_scale = activation_to_int8(x, qbit)
+
+    def _cleanup(_ref, cache_key=key):
+        _ACTIVATION_INT8_CACHE.pop(cache_key, None)
+
+    _ACTIVATION_INT8_CACHE[key] = (weakref.ref(x, _cleanup), x_int, inv_scale)
+    _ACTIVATION_INT8_CACHE_ORDER.append(key)
+    while len(_ACTIVATION_INT8_CACHE_ORDER) > _ACTIVATION_INT8_CACHE_MAX_ENTRIES:
+        old_key = _ACTIVATION_INT8_CACHE_ORDER.pop(0)
+        _ACTIVATION_INT8_CACHE.pop(old_key, None)
     return x_int, inv_scale
 
 
@@ -110,6 +191,84 @@ def _int8_gemm_kernel(
                     C[mi, nj] = Cl[i, j]
 
     return int8_gemm
+
+
+@tilelang.jit(out_idx=[4])
+def _fused_activation_int8_gemm_kernel(
+    block_M=64,
+    block_N=64,
+    block_K=64,
+    num_stages=2,
+    threads=128,
+    dtype="float16",
+):
+    """Fuse q8 activation quantization, INT8 GEMM, and dequant epilogue."""
+    M, N, K = T.int32(), T.int32(), T.int32()
+
+    @T.prim_func
+    def fused_activation_int8_gemm(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((N, K), "int8"),
+        S: T.Tensor((1,), "float32"),
+        Bias: T.Tensor((N,), dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(
+            T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
+        ) as (bx, by):
+            Af = T.alloc_fragment((block_M, block_K), dtype)
+            Af_reshaped = T.reshape(Af, [block_M, 1, block_K])
+            tile_absmax = T.alloc_fragment((block_M, 1), "float32")
+            row_absmax = T.alloc_fragment((block_M,), "float32")
+            As = T.alloc_shared((block_M, block_K), "int8")
+            Bs = T.alloc_shared((block_N, block_K), "int8")
+            Cl = T.alloc_fragment((block_M, block_N), "int32")
+            T.clear(Cl)
+            T.clear(row_absmax)
+
+            # Pass 1: row-wise absmax over the full K dimension.
+            for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=1):
+                T.copy(
+                    A[by * block_M : by * block_M + block_M,
+                      ko * block_K : ko * block_K + block_K],
+                    Af,
+                )
+                T.reduce_absmax(Af_reshaped, tile_absmax, dim=2)
+                for i in T.Parallel(block_M):
+                    row_absmax[i] = T.max(row_absmax[i], tile_absmax[i, 0])
+
+            w_scale = T.cast(S[0], "float32")
+
+            # Pass 2: quantize A tile into int8 shared memory and run int8 GEMM.
+            for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
+                T.copy(
+                    A[by * block_M : by * block_M + block_M,
+                      ko * block_K : ko * block_K + block_K],
+                    Af,
+                )
+                for i, k in T.Parallel(block_M, block_K):
+                    q_scale = 127.0 / T.max(row_absmax[i], 1.0e-5)
+                    q = T.round(T.cast(Af[i, k], "float32") * q_scale)
+                    As[i, k] = T.cast(T.clamp(q, -128.0, 127.0), "int8")
+                T.copy(
+                    B[bx * block_N : bx * block_N + block_N,
+                      ko * block_K : ko * block_K + block_K],
+                    Bs,
+                )
+                T.gemm(As, Bs, Cl, transpose_B=True)
+
+            for i, j in T.Parallel(block_M, block_N):
+                mi = by * block_M + i
+                nj = bx * block_N + j
+                if mi < M and nj < N:
+                    act_scale = row_absmax[i] / 127.0
+                    value = (
+                        T.cast(Cl[i, j], "float32") * act_scale * w_scale
+                        + T.cast(Bias[nj], "float32")
+                    )
+                    C[mi, nj] = T.cast(value, dtype)
+
+    return fused_activation_int8_gemm
 
 
 # ---- fp16 GEMM (for 8-bit CPU-dequant fallback) ----
@@ -573,6 +732,74 @@ class Int8BitLinearKernel(Kernel):
         """
         self._compile()
         return self._compiled(A_int8, B_int8.contiguous())
+
+
+# =========================================================================
+# FusedActivationInt8BitLinearKernel
+# =========================================================================
+
+
+class FusedActivationInt8BitLinearKernel(Kernel):
+    """Fuse q8 activation quantization + INT8 GEMM + dequant epilogue."""
+
+    supported_archs = [80, 86, 89, 90]
+    _compiled_cache: dict[tuple, object] = {}
+
+    def __init__(self, M, N, K, dtype=torch.float16, config=None, tune=False):
+        super().__init__()
+        self.M, self.N, self.K = M, N, K
+        self.dtype = dtype
+        self.init_config(config, tune)
+        self._compiled = None
+
+    @property
+    def default_config(self):
+        sm = get_sm_version()
+        if sm >= 80:
+            b = {"block_M": 64, "block_N": 64, "block_K": 64,
+                 "num_stages": 2, "threads": 128}
+        else:
+            b = {"block_M": 64, "block_N": 64, "block_K": 64,
+                 "num_stages": 1, "threads": 128}
+        b["block_M"] = min(b["block_M"], self.M)
+        b["block_N"] = min(b["block_N"], self.N)
+        return b
+
+    def _can_use_tilelang(self):
+        return self.M >= 64 and self.N >= 16 and self.K >= 64
+
+    def _compile(self):
+        if self._compiled is None:
+            key = (self.M, self.N, self.K, self.dtype_str,
+                   tuple(sorted(self.config.items())))
+            cached = FusedActivationInt8BitLinearKernel._compiled_cache.get(key)
+            if cached is not None:
+                self._compiled = cached
+            else:
+                self._compiled = _fused_activation_int8_gemm_kernel.compile(
+                    dtype=self.dtype_str,
+                    **self.config,
+                )
+                FusedActivationInt8BitLinearKernel._compiled_cache[key] = self._compiled
+
+    def forward(self, A, B_int8, scale, bias):
+        """Run fused activation quantization and INT8 GEMM.
+
+        Args:
+            A: Activation [M, K] in fp16/bf16/fp32.
+            B_int8: Quantized weight [N, K].
+            scale: Weight dequant scale.
+            bias: Bias [N].
+
+        Returns:
+            Output [M, N] with dtype matching A.
+        """
+        self._compile()
+        if not isinstance(scale, torch.Tensor):
+            scale = torch.tensor([scale], dtype=torch.float32, device=A.device)
+        else:
+            scale = scale.reshape(1).to(torch.float32)
+        return self._compiled(A, B_int8.contiguous(), scale, bias)
 
 
 # =========================================================================

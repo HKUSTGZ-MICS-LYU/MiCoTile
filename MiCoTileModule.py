@@ -11,6 +11,11 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from .kernels.linear import (
+    clear_activation_int8_cache,
+    get_activation_int8_cache_stats,
+)
+
 
 class MiCoTileModule(nn.Module):
     """A model with quantized linear/conv layers accelerated by TileLang.
@@ -125,13 +130,14 @@ class MiCoTileModule(nn.Module):
         dicts sorted by latency descending.
         """
         self.eval()
+        model_inputs = _as_input_tuple(x)
         # Collect input tensors for each wrapper by running a dry forward pass.
-        wrapper_inputs: dict[str, torch.Tensor] = {}
+        wrapper_inputs: dict[str, tuple] = {}
         hooks = []
 
         def _make_hook(name: str):
             def _hook(module, inp, _out):
-                wrapper_inputs[name] = inp[0]
+                wrapper_inputs[name] = tuple(inp)
             return _hook
 
         for name, module in self._model.named_modules():
@@ -139,7 +145,7 @@ class MiCoTileModule(nn.Module):
                 hooks.append(module.register_forward_hook(_make_hook(name)))
 
         # Dry run to capture inputs
-        _ = self._model(x)
+        _ = self._model(*model_inputs)
 
         for hook in hooks:
             hook.remove()
@@ -148,7 +154,7 @@ class MiCoTileModule(nn.Module):
         results: list[dict] = []
         for name, module in self._model.named_modules():
             if isinstance(module, _get_wrapper_types()):
-                inp = wrapper_inputs.get(name, x)
+                inp = wrapper_inputs.get(name, model_inputs)
                 results.append({
                     "name": name,
                     "type": type(module).__name__,
@@ -198,7 +204,9 @@ class MiCoTileModule(nn.Module):
         """Build an end-to-end benchmark report for JSON/CSV export."""
         self.eval()
         operators = self.operator_summary(x)
+        clear_activation_int8_cache(reset_stats=True)
         tile_stats = self.benchmark(x, warmup=warmup, rep=rep)
+        activation_cache_stats = get_activation_int8_cache_stats()
         layer_stats = self.benchmark_layers(
             x,
             warmup=layer_warmup,
@@ -213,6 +221,7 @@ class MiCoTileModule(nn.Module):
             "operators": operators,
             "layers": layer_stats,
             "summary": _summarize_operator_paths(operators),
+            "activation_int8_cache": activation_cache_stats,
         }
 
         if reference_model is not None:
@@ -242,6 +251,14 @@ def _summarize_timings(timings: list[float]) -> dict:
         "min_ms": float(t.min()),
         "max_ms": float(t.max()),
     }
+
+
+def _as_input_tuple(inputs) -> tuple:
+    if isinstance(inputs, tuple):
+        return inputs
+    if isinstance(inputs, list):
+        return tuple(inputs)
+    return (inputs,)
 
 
 def _summarize_operator_paths(operators: list[dict]) -> dict:
@@ -293,13 +310,16 @@ def _bench_model(
 
 def _bench_single_module(
     module: nn.Module,
-    x: torch.Tensor,
+    inputs,
     warmup: int,
     rep: int,
 ) -> float:
     """Profile a single module's forward pass."""
+    if not isinstance(inputs, tuple):
+        inputs = (inputs,)
+    x = inputs[0]
     for _ in range(warmup):
-        _ = module(x)
+        _ = module(*inputs)
 
     if x.device.type == "cuda":
         start = torch.cuda.Event(enable_timing=True)
@@ -307,7 +327,7 @@ def _bench_single_module(
         timings = []
         for _ in range(rep):
             start.record()
-            _ = module(x)
+            _ = module(*inputs)
             end.record()
             torch.cuda.synchronize()
             timings.append(start.elapsed_time(end))
@@ -315,7 +335,7 @@ def _bench_single_module(
         timings = []
         for _ in range(rep):
             t0 = time.perf_counter()
-            _ = module(x)
+            _ = module(*inputs)
             timings.append((time.perf_counter() - t0) * 1000.0)
 
     return float(torch.tensor(timings).mean())

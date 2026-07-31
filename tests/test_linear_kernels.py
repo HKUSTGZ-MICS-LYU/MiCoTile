@@ -10,7 +10,12 @@ sys.path.insert(0, ".")
 
 from MiCoQLayers import BitLinear
 from MiCoTile.MiCoTileGen import _BitLinearWrapper
-from MiCoTile.kernels.linear import activation_to_int8
+from MiCoTile.kernels.linear import (
+    activation_to_int8,
+    activation_to_int8_cached,
+    clear_activation_int8_cache,
+    get_activation_int8_cache_stats,
+)
 from MiCoTile.kernels.pack import get_pack_factor, pack_weights
 
 
@@ -47,6 +52,30 @@ def _assert_wrapper_matches_mico(layer, x, *, use_int8_gemm, rtol, atol):
     wrapper = _BitLinearWrapper(
         copy.deepcopy(layer),
         use_int8_gemm=use_int8_gemm,
+    ).to(x.device).eval()
+    ref = ref_layer(x)
+    out = wrapper(x)
+    assert out.shape == ref.shape
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+
+def _assert_wrapper_matches_mico_with_options(
+    layer,
+    x,
+    *,
+    use_int8_gemm,
+    use_activation_cache=True,
+    fuse_activation_quant=False,
+    rtol,
+    atol,
+):
+    ref_layer = copy.deepcopy(layer).to(x.device).eval()
+    wrapper = _BitLinearWrapper(
+        copy.deepcopy(layer),
+        use_int8_gemm=use_int8_gemm,
+        use_activation_cache=use_activation_cache,
+        fuse_activation_quant=fuse_activation_quant,
     ).to(x.device).eval()
     ref = ref_layer(x)
     out = wrapper(x)
@@ -107,6 +136,24 @@ def test_bitlinear_8bit_dequant_fallback_matches_mico_ptq():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_bitlinear_fused_activation_int8_matches_mico_ptq():
+    """Fused q8 activation quant + INT8 GEMM preserves MiCo PTQ output."""
+    dtype = torch.float16
+    device = torch.device("cuda")
+    layer = _make_bitlinear(256, 128, w_bit=8, act_q=8)
+    x = torch.randn(2, 64, 256, device=device, dtype=dtype)
+    _assert_wrapper_matches_mico_with_options(
+        layer,
+        x,
+        use_int8_gemm=True,
+        use_activation_cache=False,
+        fuse_activation_quant=True,
+        rtol=0.05,
+        atol=0.12,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_bitlinear_lowbit_fallback_slices_padded_k_dimension():
     """Small-M low-bit fallback uses raw qweight with the real input K."""
     dtype = torch.float16
@@ -134,6 +181,26 @@ def test_activation_to_int8_quantizes_expected_shape(qbit):
     assert x_int.shape == x.shape
     assert inv_scale.shape == (2, 1)
     assert torch.isfinite(inv_scale).all()
+
+
+def test_activation_to_int8_cached_reuses_identical_live_tensor():
+    """CCT q/k/v projections can share activation quantization safely."""
+    clear_activation_int8_cache(reset_stats=True)
+    x = torch.randn(4, 16)
+
+    x_int0, scale0 = activation_to_int8_cached(x, 8)
+    x_int1, scale1 = activation_to_int8_cached(x, 8)
+    stats = get_activation_int8_cache_stats()
+    assert stats["misses"] == 1
+    assert stats["hits"] == 1
+    assert x_int0 is x_int1
+    assert scale0 is scale1
+
+    x.add_(1.0)
+    x_int2, _ = activation_to_int8_cached(x, 8)
+    stats = get_activation_int8_cache_stats()
+    assert stats["misses"] == 2
+    assert x_int2 is not x_int0
 
 
 @pytest.mark.parametrize("w_bit", [1, 2, 4, 8])
