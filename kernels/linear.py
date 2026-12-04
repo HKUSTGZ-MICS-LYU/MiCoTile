@@ -161,9 +161,9 @@ def _int8_gemm_kernel(
 
     @T.prim_func
     def int8_gemm(
-        A: T.Tensor((M, K), "int8"),
-        B: T.Tensor((N, K), "int8"),
-        C: T.Tensor((M, N), "int32"),
+        A: T.Tensor((M, K), T.int8),
+        B: T.Tensor((N, K), T.int8),
+        C: T.Tensor((M, N), T.int32),
     ):
         with T.Kernel(
             T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
@@ -208,8 +208,8 @@ def _fused_activation_int8_gemm_kernel(
     @T.prim_func
     def fused_activation_int8_gemm(
         A: T.Tensor((M, K), dtype),
-        B: T.Tensor((N, K), "int8"),
-        S: T.Tensor((1,), "float32"),
+        B: T.Tensor((N, K), T.int8),
+        S: T.Tensor((1,), T.float32),
         Bias: T.Tensor((N,), dtype),
         C: T.Tensor((M, N), dtype),
     ):
@@ -333,8 +333,8 @@ def _dequant_8bit_kernel(
     @T.prim_func
     def dequant_8bit(
         A: T.Tensor((M, K), dtype),
-        B: T.Tensor((K, N), "int8"),
-        S: T.Tensor((1,), "float32"),
+        B: T.Tensor((K, N), T.int8),
+        S: T.Tensor((1,), T.float32),
         Bias: T.Tensor((N,), dtype),
         C: T.Tensor((M, N), dtype),
     ):
@@ -387,8 +387,8 @@ def _dequant_4bit_kernel(
     @T.prim_func
     def dequant_4bit(
         A: T.Tensor((M, K), dtype),
-        B: T.Tensor((K // 2, N), "int8"),
-        S: T.Tensor((1,), "float32"),
+        B: T.Tensor((K // 2, N), T.int8),
+        S: T.Tensor((1,), T.float32),
         Bias: T.Tensor((N,), dtype),
         C: T.Tensor((M, N), dtype),
     ):
@@ -451,8 +451,8 @@ def _dequant_2bit_kernel(
     @T.prim_func
     def dequant_2bit(
         A: T.Tensor((M, K), dtype),
-        B: T.Tensor((K // 4, N), "int8"),
-        S: T.Tensor((1,), "float32"),
+        B: T.Tensor((K // 4, N), T.int8),
+        S: T.Tensor((1,), T.float32),
         Bias: T.Tensor((N,), dtype),
         C: T.Tensor((M, N), dtype),
     ):
@@ -517,8 +517,8 @@ def _dequant_1bit_kernel(
     @T.prim_func
     def dequant_1bit(
         A: T.Tensor((M, K), dtype),
-        B: T.Tensor((K // 8, N), "int8"),
-        S: T.Tensor((1,), "float32"),
+        B: T.Tensor((K // 8, N), T.int8),
+        S: T.Tensor((1,), T.float32),
         Bias: T.Tensor((N,), dtype),
         C: T.Tensor((M, N), dtype),
     ):

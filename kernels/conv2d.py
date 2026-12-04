@@ -59,8 +59,8 @@ def _conv2d_8bit_kernel(
     @T.prim_func
     def conv2d_8bit(
         A: T.Tensor((N, H, W, C), dtype),
-        B: T.Tensor((K_total, F), "int8"),
-        S: T.Tensor((1,), "float32"),
+        B: T.Tensor((K_total, F), T.int8),
+        S: T.Tensor((1,), T.float32),
         Bias: T.Tensor((F,), dtype),
         C_out: T.Tensor((N, OH, OW, F), dtype),
     ):
@@ -117,8 +117,8 @@ def _conv2d_4bit_kernel(
     @T.prim_func
     def conv2d_4bit(
         A: T.Tensor((N, H, W, C), dtype),
-        B: T.Tensor((K_half, F), "int8"),
-        S: T.Tensor((1,), "float32"),
+        B: T.Tensor((K_half, F), T.int8),
+        S: T.Tensor((1,), T.float32),
         Bias: T.Tensor((F,), dtype),
         C_out: T.Tensor((N, OH, OW, F), dtype),
     ):
@@ -180,8 +180,8 @@ def _conv2d_2bit_kernel(
     @T.prim_func
     def conv2d_2bit(
         A: T.Tensor((N, H, W, C), dtype),
-        B: T.Tensor((K_quarter, F), "int8"),
-        S: T.Tensor((1,), "float32"),
+        B: T.Tensor((K_quarter, F), T.int8),
+        S: T.Tensor((1,), T.float32),
         Bias: T.Tensor((F,), dtype),
         C_out: T.Tensor((N, OH, OW, F), dtype),
     ):
@@ -244,8 +244,8 @@ def _conv2d_1bit_kernel(
     @T.prim_func
     def conv2d_1bit(
         A: T.Tensor((N, H, W, C), dtype),
-        B: T.Tensor((K_eighth, F), "int8"),
-        S: T.Tensor((1,), "float32"),
+        B: T.Tensor((K_eighth, F), T.int8),
+        S: T.Tensor((1,), T.float32),
         Bias: T.Tensor((F,), dtype),
         C_out: T.Tensor((N, OH, OW, F), dtype),
     ):
