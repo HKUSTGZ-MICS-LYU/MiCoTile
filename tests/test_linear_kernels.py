@@ -2,11 +2,16 @@
 
 import copy
 import sys
+from pathlib import Path
 
 import pytest
 import torch
 
-sys.path.insert(0, ".")
+_MICOTILE_PARENT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = _MICOTILE_PARENT.parent if _MICOTILE_PARENT.name == "ext" else _MICOTILE_PARENT
+for _p in (str(_REPO_ROOT), str(_MICOTILE_PARENT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from MiCoQLayers import BitLinear
 from MiCoTile.MiCoTileGen import _BitLinearWrapper

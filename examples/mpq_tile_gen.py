@@ -2,7 +2,7 @@
 """mpq_tile_gen.py — Generate a TileLang-accelerated inference module from a MiCoModel.
 
 Usage:
-    python MiCoTile/examples/mpq_tile_gen.py lenet_mnist \\
+    python ext/MiCoTile/examples/mpq_tile_gen.py lenet_mnist \\
         --weight-q 8 --act-q 8 --benchmark
 
 The script:
@@ -15,11 +15,15 @@ The script:
 import argparse
 import sys
 import time
+from pathlib import Path
 
 import torch
 
-# Make sure the parent repo is on PYTHONPATH
-sys.path.insert(0, ".")
+_MICOTILE_PARENT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = _MICOTILE_PARENT.parent if _MICOTILE_PARENT.name == "ext" else _MICOTILE_PARENT
+for _p in (str(_REPO_ROOT), str(_MICOTILE_PARENT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from MiCoTile import MiCoTileGen
 from MiCoTile.benchmarking import write_report_csv, write_report_json

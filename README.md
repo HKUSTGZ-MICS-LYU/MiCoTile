@@ -11,16 +11,16 @@ TileLang-accelerated GPU inference for [MiCo-python](https://github.com/joennwu/
 pip install tilelang torch
 
 # 生成 TileLang 推理模块
-python MiCoTile/examples/mpq_tile_gen.py lenet_mnist --check
+python ext/MiCoTile/examples/mpq_tile_gen.py lenet_mnist --check
 
 # 完整测试集 accuracy 对比
-python MiCoTile/examples/mpq_tile_gen.py lenet_mnist --test
+python ext/MiCoTile/examples/mpq_tile_gen.py lenet_mnist --test
 
 # 4-bit 量化推理
-python MiCoTile/examples/mpq_tile_gen.py mobilenetv2_cifar100 --weight-q 4 --test
+python ext/MiCoTile/examples/mpq_tile_gen.py mobilenetv2_cifar100 --weight-q 4 --test
 
 # Benchmark
-python MiCoTile/examples/mpq_tile_gen.py lenet_mnist --benchmark
+python ext/MiCoTile/examples/mpq_tile_gen.py lenet_mnist --benchmark
 ```
 
 ## Architecture
